@@ -1,0 +1,15 @@
+version: 1
+policy:
+  enforcement: enforce
+signatures:
+  required: true
+identity:
+  require_verified_github_identity: true
+  require_github_account: true
+  verify_author: true
+  verify_committer: false
+  verify_signer: false
+limits:
+  max_commits: 10
+  max_api_requests: 50
+  retries: 0
