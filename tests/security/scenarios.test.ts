@@ -377,4 +377,66 @@ describe('Scenario L/M/N/Q/R: workflow and policy integrity', { concurrency: 1 }
     });
     assert.equal(result.outputs['total-commits'], '2');
   });
+
+  it('B05-SC-01: a changed fork head is re-read from the pull request commits API', async () => {
+    // The event payload still carries the original head SHA, while the API now
+    // reports the current two-commit set. Evaluation must use the current API
+    // result, not the stale event head.
+    const firstHead = commitDetail({ sha: 'd'.repeat(40) });
+    const secondHead = commitDetail({ sha: 'e'.repeat(40) });
+    const payload = {
+      pull_request: { number: 7, base: { sha: BASE_SHA }, head: { sha: firstHead.sha } },
+    };
+    const result = await runHarness({
+      payload,
+      commits: [firstHead, secondHead],
+      prCommits: [firstHead.sha, secondHead.sha],
+    });
+    // Both commits are valid, so enforcement passes — the point of this test is
+    // that the API-reported current set (including the second commit, which is
+    // absent from the stale event head) was fully evaluated.
+    assert.equal(result.exitCode, 0);
+    const reported = result.reportJson?.commits.map((commit) => commit.sha).sort() ?? [];
+    assert.deepEqual(reported, [firstHead.sha, secondHead.sha].sort());
+    assert.equal(result.outputs['total-commits'], '2');
+    assert.equal(result.outputs['failed-commits'], '0');
+    assert.equal(result.reportJson?.context.headSha, firstHead.sha);
+    const prCalls = result.calls.filter((call) => call.url.includes('/pulls/7/commits'));
+    assert.ok(prCalls.length > 0);
+  });
+
+  it('B05-SC-02: a same-repository PR uses the same base policy and commit evaluation', async () => {
+    // The harness uses a pull_request event whose base and head are the same
+    // repository (`acme/widgets`). A signed commit from a same-repo branch
+    // passes; an unsigned commit is rejected with the same classification as
+    // the fork case.
+    const passed = await runHarness({ commits: [signed] });
+    assert.equal(passed.exitCode, 0);
+    assert.equal(passed.outputs.result, 'passed');
+    assert.equal(passed.reportJson?.context.eventName, 'pull_request');
+    assert.equal(passed.reportJson?.context.repository, 'acme/widgets');
+
+    const failed = await runHarness({ commits: [unsigned] });
+    assert.equal(failed.exitCode, 1);
+    assert.equal(failed.outputs.result, 'failed');
+    assert.ok(failed.reportJson?.commits[0]?.checks.some((check) => check.code === 'UNSIGNED_COMMIT' && check.status === 'failed'));
+  });
+
+  it('B05-SC-03: an inaccessible pull request source fails closed', async () => {
+    const result = await runHarness({
+      commits: [signed],
+      extraRoutes: [
+        {
+          url: (url) => url.includes('/pulls/7/commits'),
+          status: 404,
+          body: { message: 'Not Found' },
+        },
+      ],
+    });
+    assert.equal(result.exitCode, 1);
+    assert.equal(result.outputs.result, 'error');
+    assert.equal(result.reportJson?.summary.result, 'error');
+    assert.match(result.stdout, /API_NOT_FOUND|COMMIT_DISCOVERY_FAILED|Not Found/i);
+    assert.equal((result.reportJson?.commits.length ?? 0) === 0, true);
+  });
 });
