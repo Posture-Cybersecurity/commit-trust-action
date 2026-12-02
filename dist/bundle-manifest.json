@@ -1,7 +1,7 @@
 {
   "format": 1,
   "nodeRuntime": "node24",
-  "sourceHash": "38d0eec7425f9355d20205a1343cd93b5ce3468bb0a3df02795887c954e5ee7f",
+  "sourceHash": "199ec6e5bec27f3d85ef12486466989c8dbedaaaff9c0f7d289e8f51f1718ad0",
   "files": {
     "cli.js": {
       "sha256": "107e66a70d7e4b3fe0c9b6a344abf6385aeed022e7259c0633b6019dee1a865e",
