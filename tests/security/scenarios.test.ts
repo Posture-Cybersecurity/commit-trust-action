@@ -1,6 +1,6 @@
 ﻿import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { runHarness, basePolicy, GITHUB_TOKEN, APP_PRIVATE_KEY, BASE_SHA, HEAD_SHA } from '../helpers/harness.js';
+import { runHarness, basePolicy, GITHUB_TOKEN, APP_PRIVATE_KEY, BASE_SHA, HEAD_SHA, BASE_REPO, prEventPayload, pullRequestMetadata } from '../helpers/harness.js';
 import { commitDetail, rawDomainPolicy } from '../helpers/factories.js';
 import { generateChallengeToken } from '../../src/domain/challenge.js';
 
@@ -378,31 +378,84 @@ describe('Scenario L/M/N/Q/R: workflow and policy integrity', { concurrency: 1 }
     assert.equal(result.outputs['total-commits'], '2');
   });
 
-  it('B05-SC-01: a changed fork head is re-read from the pull request commits API', async () => {
-    // The event payload still carries the original head SHA, while the API now
-    // reports the current two-commit set. Evaluation must use the current API
-    // result, not the stale event head.
+  it('B05-SC-01: a stale fork head fails closed instead of evaluating a different head', async () => {
+    // Corrected behaviour (PSA3-B05-GAP3). The event payload still carries the
+    // original head, but the PR has moved to a second commit. Before the fix the
+    // Action evaluated the current API set and reported the stale head; now it
+    // refuses to evaluate or report on a set that does not belong to the event head.
     const firstHead = commitDetail({ sha: 'd'.repeat(40) });
     const secondHead = commitDetail({ sha: 'e'.repeat(40) });
-    const payload = {
-      pull_request: { number: 7, base: { sha: BASE_SHA }, head: { sha: firstHead.sha } },
-    };
     const result = await runHarness({
-      payload,
+      payload: prEventPayload(firstHead.sha),
       commits: [firstHead, secondHead],
       prCommits: [firstHead.sha, secondHead.sha],
+      inputs: { 'INPUT_POST-STATUS': 'true' },
     });
-    // Both commits are valid, so enforcement passes — the point of this test is
-    // that the API-reported current set (including the second commit, which is
-    // absent from the stale event head) was fully evaluated.
+    assert.equal(result.exitCode, 1);
+    assert.equal(result.outputs.result, 'error');
+    assert.match(result.stdout, /head is now e{40}/);
+    assert.equal(result.reportJson?.commits.length ?? 0, 0);
+    assert.equal(result.calls.some((call) => call.url.includes('/pulls/7/commits')), false);
+    assert.equal(result.calls.some((call) => call.method === 'POST' && call.url.includes('/statuses/')), false);
+  });
+
+  it('B05-SC-04: a success status is posted only to the evaluated head', async () => {
+    const result = await runHarness({ commits: [signed], inputs: { 'INPUT_POST-STATUS': 'true' } });
     assert.equal(result.exitCode, 0);
-    const reported = result.reportJson?.commits.map((commit) => commit.sha).sort() ?? [];
-    assert.deepEqual(reported, [firstHead.sha, secondHead.sha].sort());
-    assert.equal(result.outputs['total-commits'], '2');
-    assert.equal(result.outputs['failed-commits'], '0');
-    assert.equal(result.reportJson?.context.headSha, firstHead.sha);
-    const prCalls = result.calls.filter((call) => call.url.includes('/pulls/7/commits'));
-    assert.ok(prCalls.length > 0);
+    const statuses = result.calls.filter((call) => call.method === 'POST' && call.url.includes('/statuses/'));
+    assert.equal(statuses.length, 1);
+    assert.ok(statuses[0]?.url.endsWith(`/statuses/${signed.sha}`));
+    assert.equal(result.reportJson?.context.headSha, signed.sha);
+  });
+
+  it('B05-SC-05: no status is posted to a head outside the evaluated commit set', async () => {
+    const result = await runHarness({
+      eventName: 'workflow_dispatch',
+      payload: { inputs: { head: HEAD_SHA } },
+      commits: [signed],
+      defaultBranch: 'main',
+      inputs: { 'INPUT_POST-STATUS': 'true', 'INPUT_COMMIT-SHAS': signed.sha },
+    });
+    assert.equal(result.exitCode, 0);
+    assert.equal(result.calls.some((call) => call.method === 'POST' && call.url.includes('/statuses/')), false);
+  });
+
+  it('B05-SC-06: fork origin is reported for information only and does not change the decision', async () => {
+    const fork = await runHarness({ commits: [signed] });
+    const same = await runHarness({
+      commits: [signed],
+      extraRoutes: [
+        {
+          url: (url) => url.endsWith('/repos/acme/widgets/pulls/7'),
+          body: pullRequestMetadata({ headSha: signed.sha, commits: 1, headRepo: { full_name: 'acme/widgets', id: 1001, fork: false } }),
+        },
+      ],
+    });
+    assert.deepEqual(fork.reportJson?.context.pullRequestOrigin, { headRepository: 'mallory/widgets', fork: true });
+    assert.deepEqual(same.reportJson?.context.pullRequestOrigin, { headRepository: 'acme/widgets', fork: false });
+    assert.equal(fork.outputs.result, 'passed');
+    assert.equal(same.outputs.result, 'passed');
+  });
+
+  it('B05-SC-07: a PR beyond the 250-commit API limit errors instead of passing on a partial set', async () => {
+    const result = await runHarness({
+      commits: [signed],
+      policy: { ...basePolicy, limits: { max_commits: 1000 } },
+      extraRoutes: [{ url: (url) => url.endsWith('/repos/acme/widgets/pulls/7'), body: pullRequestMetadata({ headSha: signed.sha, commits: 300 }) }],
+    });
+    assert.equal(result.exitCode, 1);
+    assert.equal(result.outputs.result, 'error');
+    assert.match(result.stdout, /COMMIT_LIMIT_EXCEEDED|at most 250/);
+  });
+
+  it('B05-SC-08: a malformed PR base SHA is never used as a policy ref', async () => {
+    const result = await runHarness({
+      commits: [signed],
+      payload: { pull_request: { number: 7, base: { sha: 'main', repo: BASE_REPO }, head: { sha: signed.sha, repo: BASE_REPO } } },
+    });
+    assert.equal(result.exitCode, 1);
+    assert.equal(result.outputs.result, 'error');
+    assert.equal(result.calls.some((call) => call.url.includes('/contents/') && call.url.includes('ref=main')), false);
   });
 
   it('B05-SC-02: a same-repository PR uses the same base policy and commit evaluation', async () => {

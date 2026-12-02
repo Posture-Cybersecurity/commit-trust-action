@@ -23,6 +23,8 @@ export interface RunContext {
   headSha: string | null;
   commitDiscovery: string;
   excludedCommits: Array<{ sha: string; reason: string }>;
+  /** Informational fork-origin classification (PSA3-B05-GAP1); not a trust input. */
+  pullRequestOrigin?: { headRepository: string | null; fork: boolean | null };
 }
 
 export interface RunReport {

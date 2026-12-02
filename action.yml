@@ -1,5 +1,5 @@
 name: 'Commit Trust'
-description: 'Verify commit signatures, contributor identity, domain control and GitHub organisation membership with an audit-enforceable policy.'
+description: 'Verify commit signatures, contributor identity, domain control and GitHub organisation membership against a trust policy.'
 author: 'POSTURE Technology'
 branding:
   icon: 'shield'

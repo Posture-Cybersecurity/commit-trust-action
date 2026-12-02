@@ -69,8 +69,8 @@ Trust boundaries: policy is read from trusted base SHA on PRs; fork metadata is 
 
 ## Current state
 
-- Completed: PSA-002, B-01–B-04, B-05 security validation + report + register update + regression tests (136 tests).
-- Outstanding implementation gaps (B-05): explicit fork-origin classification, base repo identity validation, current PR head SHA cross-check, explicit full-SHA validation — classify each before implementing.
+- Completed: PSA-002, B-01–B-04, B-05 security validation + report + register update + regression tests.
+- B-05 remediation (branch `psa-003-b05-remediation`, 168 tests): GAP1 report-only fork origin; GAP2 base repo identity; GAP3 head double-read + status only on evaluated head; GAP4 full-SHA validation; PR commit-list completeness / 250-commit limit. Live re-validation pending; not merged to `main`.
 - Outstanding live tests: B05-06, B05-07.
 - Outstanding cleanup: delete `B05_FORK_MARKER` repo secret, `B05_ORG_MARKER` org secret, remote branch `psa-003-b05-policy`, disposable fork `Hacksoull/commit-trust-action-b05-test` (blocked on `delete_repo` scope/admin rights).
 - Deferred: B-04 cleanup of test TXT records (intentionally retained).
@@ -78,7 +78,7 @@ Trust boundaries: policy is read from trusted base SHA on PRs; fork metadata is 
 
 ## Current continuation point
 
-PSA-003 B-05. Do not begin B-06 or B-07 until B-05 disposition is explicit and user authorises. Next: assess the four implementation gaps against current source, then either implement narrow fixes with regression tests or document as not applicable; then resolve cleanup permission or record manual owner action; then close B-05 formally.
+PSA-003 B-05. Do not begin B-06 or B-07 until B-05 disposition is explicit and user authorises. Next: user review/merge of `psa-003-b05-remediation`; live re-validation of the corrected behaviour (with authorisation); resolve cleanup permission or record manual owner action; then close B-05 formally. B-05 is not fully closed.
 
 ## Operating rules for Claude
 

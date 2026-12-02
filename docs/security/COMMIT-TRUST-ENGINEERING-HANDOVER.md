@@ -66,17 +66,19 @@ See CLAUDE.md § Security invariants and `.claude/commands/fortify.md`.
 
 ## 9. Test results
 
-- 136 tests passing (unit + security + cli) after B-05 regression tests.
-- `npm run check` passes: typecheck, lint, test, validate:examples, build, audit:runtime.
-- New B-05 tests: `B05-SC-01`, `B05-SC-02`, `B05-SC-03` in `tests/security/scenarios.test.ts`.
+- After the B-05 remediation (branch `psa-003-b05-remediation`): 168 tests pass (`npm test`), 5 CLI tests pass; typecheck, lint, validate:examples, build + bundle verification, audit:runtime and `git diff --check` all pass. Previously 136.
+- B-05 scenario tests: `B05-SC-01` (now expects fail-closed on a stale head), `B05-SC-02`, `B05-SC-03`, plus new `B05-SC-04`…`B05-SC-08` in `tests/security/scenarios.test.ts`; commit-discovery regression tests in `tests/unit/commits.test.ts`.
 
 ## 10. Known gaps
 
-B-05 implementation gaps (classify before implementing):
-1. Explicit fork-origin classification — OPEN.
-2. Base repository identity validation — OPEN.
-3. Current PR head SHA cross-check — OPEN (limitation documented).
-4. Explicit full-SHA validation — OPEN.
+B-05 implementation gaps — remediated, see `PSA-003-B05-REPORT.md` Section 21:
+1. Explicit fork-origin classification — IMPLEMENTED, report-only (`context.pullRequestOrigin`).
+2. Base repository identity validation — IMPLEMENTED; automated tests pass; live re-validation pending.
+3. Current PR head SHA cross-check — IMPLEMENTED (double read, fail closed, status only on evaluated head); live re-validation pending.
+4. Explicit full-SHA validation — IMPLEMENTED; live re-validation pending.
+5. PR commit-list completeness / 250-commit API limit (found during assessment) — IMPLEMENTED; live re-validation pending.
+
+Residual: A→B→A head flip during listing is not detectable by the double read (count + head checks still apply); fork-PR `workflow_run` association via `/commits/{sha}/pulls` not yet confirmed live (fails closed if unresolved).
 
 Outstanding live tests: B05-06 (same-repo control PR), B05-07 (deleted/inaccessible fork).
 
@@ -93,18 +95,17 @@ Deferred: B-04 test TXT record cleanup (records intentionally retained).
 
 ## 12. Current Git state
 
-- Branch: `main`, tracking `origin/main`.
-- Last commit: `961868484b787e971b349af772887af80acd227a` (B-05 inspection).
-- Working tree: clean at handover start; handover changes uncommitted until final commit.
+- `main` at `e2bb179` (handover), tracking `origin/main`.
+- B-05 remediation on branch `psa-003-b05-remediation` (based on `e2bb179`); see the commit recorded in the remediation report. Not merged to `main`.
 
 ## 13. Current blocker register
 
-`docs/security/PSA-003-BLOCKER-REGISTER.md` — B-02/B-03/B-04 closed; PSA3-B05 pending/blocked; B04 cleanup open; B04 removal/timeout deferred.
+`docs/security/PSA-003-BLOCKER-REGISTER.md` — B-02/B-03/B-04 closed; B-05 security validation closed, GAP1–GAP4 + completeness implemented (live re-validation pending), B-05 cleanup blocked, B-05 not fully closed; B04 cleanup open; B04 removal/timeout deferred.
 
 ## 14. Exact next actions
 
-1. Inspect current source vs the four B-05 gaps; classify each OPEN/ALREADY_IMPLEMENTED/NOT_APPLICABLE/IMPLEMENTED_AND_VERIFIED.
-2. Implement narrow fixes + regression tests only where a defect remains.
+1. Done: B-05 gaps assessed and remediated on `psa-003-b05-remediation` (report Section 21).
+2. Review and merge the remediation branch (user decision); then live re-validation of the corrected behaviour (stale head, fork PR, `workflow_run` association) with user authorisation.
 3. Resolve cleanup (delete secrets/branch/fork) or record manual owner action.
 4. Execute B05-06 and B05-07 only after explicit user authorisation.
 5. Update reports and blocker register; run `npm run check`; commit with focused message.
@@ -113,7 +114,7 @@ Deferred: B-04 test TXT record cleanup (records intentionally retained).
 
 - Disposable fork still exists (external permission).
 - No live same-repo control PR or deleted-fork test; coverage automated only.
-- No explicit fork-origin classification in Action output.
-- Report context `headSha` can lag behind current PR head (evaluated commits from API).
+- Corrected behaviour (stale head fails closed, >250-commit PRs refused, `workflow_run` association validation) is verified by automated tests only, not live.
+- A→B→A head flip during commit listing is not detectable by the double read.
 - B-05 temporary workflows only in closed PR/fork branch, not on `main`.
 - B-06/B-07 not started.

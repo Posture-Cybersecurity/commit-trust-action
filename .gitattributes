@@ -1,0 +1,3 @@
+# Store and check out text files with LF on every platform. dist/bundle-manifest.json
+# hashes raw source bytes, so CRLF working copies (Windows core.autocrlf) would drift from CI.
+* text=auto eol=lf
