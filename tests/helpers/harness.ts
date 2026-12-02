@@ -17,6 +17,27 @@ export const APP_PRIVATE_KEY = generateKeyPairSync('rsa', { modulusLength: 2048 
   .export({ type: 'pkcs1', format: 'pem' })
   .toString();
 
+export const REPO_ID = 1001;
+export const BASE_REPO = { full_name: 'acme/widgets', id: REPO_ID, url: 'https://api.github.test/repos/acme/widgets' };
+export const FORK_REPO = { full_name: 'mallory/widgets', id: 2002, fork: true };
+
+export function prEventPayload(headSha: string, baseRepo: unknown = BASE_REPO, number = 7): JsonValue {
+  return { pull_request: { number, base: { sha: BASE_SHA, repo: baseRepo }, head: { sha: headSha, repo: FORK_REPO } } } as JsonValue;
+}
+
+/** GET /repos/acme/widgets/pulls/{n} response; override any field per test. */
+export function pullRequestMetadata(
+  options: { headSha: string; commits: number; number?: number; baseSha?: string; baseRepo?: unknown; headRepo?: unknown },
+): JsonValue {
+  return {
+    number: options.number ?? 7,
+    state: 'open',
+    commits: options.commits,
+    base: { sha: options.baseSha ?? BASE_SHA, repo: options.baseRepo === undefined ? BASE_REPO : options.baseRepo },
+    head: { sha: options.headSha, repo: options.headRepo === undefined ? FORK_REPO : options.headRepo },
+  } as JsonValue;
+}
+
 export interface HarnessOptions {
   eventName?: string;
   payload?: JsonValue;
@@ -58,10 +79,11 @@ export const basePolicy = {
 export async function runHarness(options: HarnessOptions = {}): Promise<HarnessResult> {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'commit-trust-harness-'));
   const eventName = options.eventName ?? 'pull_request';
-  const payload = options.payload ?? {
-    pull_request: { number: 7, base: { sha: BASE_SHA }, head: { sha: HEAD_SHA } },
-  };
   const commits = options.commits ?? [];
+  const prShas = options.prCommits ?? commits.map((commit) => commit.sha);
+  // The PR head is the last listed commit unless a test supplies its own payload.
+  const headSha = prShas.at(-1) ?? HEAD_SHA;
+  const payload = options.payload ?? prEventPayload(headSha);
   const policyText = options.policyText ?? stringify(options.policy ?? basePolicy);
 
   const eventPath = path.join(dir, 'event.json');
@@ -75,11 +97,14 @@ export async function runHarness(options: HarnessOptions = {}): Promise<HarnessR
   }
 
   const routes: MockRoute[] = [];
-  const prShas = options.prCommits ?? commits.map((commit) => commit.sha);
   routes.push(...(options.extraRoutes ?? []));
   routes.push({
     url: (url) => url.includes('/pulls/7/commits'),
     body: prShas.map((sha) => ({ sha })),
+  });
+  routes.push({
+    url: (url) => url.endsWith('/repos/acme/widgets/pulls/7'),
+    body: pullRequestMetadata({ headSha, commits: new Set(prShas).size }),
   });
   for (const commit of commits) {
     routes.push({
@@ -124,6 +149,7 @@ export async function runHarness(options: HarnessOptions = {}): Promise<HarnessR
     GITHUB_EVENT_NAME: eventName,
     GITHUB_EVENT_PATH: eventPath,
     GITHUB_REPOSITORY: 'acme/widgets',
+    GITHUB_REPOSITORY_ID: String(REPO_ID),
     GITHUB_WORKSPACE: dir,
     GITHUB_API_URL: 'https://api.github.test',
     GITHUB_REF: 'refs/pull/7/merge',

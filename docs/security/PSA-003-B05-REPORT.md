@@ -3,7 +3,7 @@
 ## Status
 
 B-05 security validation: **PASS**.
-B-05 formal closure: **CLOSED**.
+B-05 formal closure: **NOT FULLY CLOSED** — previously recorded as CLOSED; reopened for the GAP2–GAP4 and commit-list completeness remediation (Section 21). Live re-validation of the corrected implementation and external cleanup remain outstanding.
 Disposable fork cleanup: **BLOCKED — external permission restriction**.
 
 The B-05 security evidence is complete and committed. Security validation closure is distinct from resource cleanup closure because the disposable fork `Hacksoull/commit-trust-action-b05-test` still exists: the authenticated identity could not delete it because the CLI token lacks `delete_repo` scope and the operation also reported missing repository admin rights. No privilege escalation or credential workaround was attempted.
@@ -250,6 +250,8 @@ Evidence:
 
 Classification: executed live and executed as an automated regression test.
 
+> **Historical behaviour.** The live runs and the original B05-SC-01 test above describe the implementation at `e2bb179`, which evaluated the current API commit set even when the event head was stale, and reported the stale head. Since the Section 21 remediation, a run whose event head no longer matches the PR head fails closed (`stale_head`), and B05-SC-01 asserts that. The live runs have not been repeated against the corrected implementation.
+
 ## 14. B05-SC-02 — Same-repository control
 
 Outcome: **PASS** (automated regression test; no new live PR was opened during this closure workstream).
@@ -352,15 +354,15 @@ Known limitation retained from the inspection:
 - Disposable fork still exists due to external permission restrictions. It contains no secrets and its PR is closed, but it is an unresolved cleanup dependency.
 - No live same-repository control PR was opened during this closure workstream; coverage is automated.
 - No live deleted-fork PR test was performed; coverage is automated with an injected 404.
-- No explicit fork-origin classification exists in the Action report. Fork status was evidenced by PR metadata and the diagnostic workflow, not by an Action output field.
-- Report context `headSha` can remain stale relative to the current PR head; evaluated commits come from the API.
+- (Historical, addressed in Section 21) No explicit fork-origin classification existed in the Action report. It is now reported, for information only, as `context.pullRequestOrigin`.
+- (Historical, addressed in Section 21) Report context `headSha` could remain stale relative to the current PR head. A stale head now fails closed.
 - The B-05 temporary workflows existed only in the closed PR/fork branch and are not present on `main`.
 
 ## 19. Final B-05 disposition
 
 B-05 security validation is **PASS**.
 
-B-05 formal closure is **CLOSED** because the required security evidence is complete, the three residual scenarios have truthful outcomes, all validation commands passed, and the evidence is committed.
+B-05 formal closure was recorded as **CLOSED** at `e2bb179`. It is now **NOT FULLY CLOSED**: the Section 21 remediation changes production behaviour and needs live re-validation, and the cleanup and live scenarios B05-06/B05-07 remain open.
 
 Cleanup closure is **OPEN** because the disposable fork could not be deleted with the available permissions. This is recorded distinctly and must not be represented as verified deletion.
 
@@ -377,3 +379,74 @@ Cleanup closure is **OPEN** because the disposable fork could not be deleted wit
 - Blocker register: `docs/security/PSA-003-BLOCKER-REGISTER.md`
 - New regression tests: `tests/security/scenarios.test.ts`
 - Disposable fork: https://github.com/Hacksoull/commit-trust-action-b05-test
+
+## 21. Remediation — GAP2–GAP4 and PR commit-list completeness
+
+Authorised by the user on 2026-12-02. Branch `psa-003-b05-remediation`, based on `e2bb179`. GAP1 is report-only by instruction.
+
+### Defects addressed
+
+| ID | Defect at `e2bb179` | Correction |
+|---|---|---|
+| GAP2 | The PR's base repository was never checked. On `workflow_run`, `pull_requests[0]` or the first result of `/commits/{sha}/pulls` was used without checking which repository or head it belonged to. | The event and API base repository must match `GITHUB_REPOSITORY`, and `GITHUB_REPOSITORY_ID` when it is set. `workflow_run` must belong to this repository. Only open PRs that target this repository and whose head is the triggering `head_sha` are candidates. More than one candidate fails closed (`ambiguous_pull_request`); a PR-triggered run with no candidate fails closed (`pull_request_unresolved`). |
+| GAP3 | The event head was never compared with the current PR head. With `post-status: true`, a success status could land on a stale head whose own commit set was not evaluated. | `GET /pulls/{n}` is read before listing commits: the head must equal the event or run head, otherwise `stale_head`. It is read again after listing: head and count must be unchanged, otherwise `head_changed_during_discovery`. The listed set must contain the head. A commit status is posted only when the head is part of the evaluated set. |
+| GAP4 | PR base and head SHAs were not validated, and malformed API commit SHAs were silently dropped. | Event and API base/head SHAs must be full SHAs (`malformed_base_sha`, `malformed_head_sha`). The PR base used as the policy ref must be a full SHA. Any malformed commit SHA from the PR commits or compare API fails closed (`malformed_api_sha`). |
+| COMPLETENESS (new) | The PR commits API returns at most 250 commits, but `max_commits` allows up to 1000, so a larger PR was evaluated on a partial set with no error. Duplicates and missing entries were not detected. | The distinct listed commits must equal the PR's `commits` count (`commit_count_mismatch`). A PR over 250 commits fails before listing with `COMMIT_LIMIT_EXCEEDED` (`github_api_limit`). |
+| GAP1 | No fork-origin classification in the report. | `context.pullRequestOrigin = { headRepository, fork }` in the JSON report. Information only; no decision depends on it. |
+
+Every new failure uses an existing error code (`COMMIT_DISCOVERY_FAILED`, `COMMIT_LIMIT_EXCEEDED`, `CONFIG_UNSAFE_SOURCE`) with a `details.reason` classification, so the public error-code contract is unchanged.
+
+### Files changed
+
+- `src/github/commits.ts` — PR metadata validation, double read, completeness check, `workflow_run` association, SHA validation.
+- `src/action/run.ts` — passes `GITHUB_REPOSITORY_ID`; status-target guard; report origin field.
+- `src/config/load.ts` — the PR base policy ref must be a full SHA.
+- `src/report/report.ts` — optional `pullRequestOrigin` context field.
+- `dist/index.js`, `dist/bundle-manifest.json` — rebuilt and verified.
+- `tests/unit/commits.test.ts`, `tests/security/scenarios.test.ts`, `tests/helpers/harness.ts` — regression coverage.
+
+### Regression coverage
+
+Unit tests (`tests/unit/commits.test.ts`):
+
+- **Valid PRs:** same-repository PR; fork PR; pagination with tolerated duplicates; exactly 250 commits accepted.
+- **Completeness:** duplicates hiding a missing commit; missing commits; extra commits; head absent from the list; 251-commit PR refused before listing; `max_commits` exceeded; zero commits.
+- **Head races:** stale head; head change during discovery.
+- **Repository identity:** wrong base repository (event and API); missing base repository (event and API); repository ID mismatch.
+- **SHA validation:** malformed or abbreviated base SHA (event and API); malformed or abbreviated head SHA (event and API); malformed API commit SHA (PR and compare).
+- **Access:** inaccessible PR or fork.
+- **`workflow_run`:** payload PR validated; foreign payload PR ignored; the lookup does not blindly take the first PR; ambiguous association (payload and lookup); unresolved PR-triggered run; push-triggered run keeps head-only; stale run head; PR metadata repository ID mismatch; foreign or missing `workflow_run.repository`; malformed `head_sha`.
+
+Security scenarios (`tests/security/scenarios.test.ts`):
+
+- **B05-SC-01 (updated):** a stale head now fails closed; no commits are listed and no status is posted.
+- **B05-SC-04:** a success status is posted only on the evaluated head.
+- **B05-SC-05:** no status is posted on a head outside the evaluated set.
+- **B05-SC-06:** fork origin is reported and the decision is unchanged.
+- **B05-SC-07:** a PR over 250 commits errors end to end.
+- **B05-SC-08:** a malformed base SHA is never used as a policy ref.
+
+Run against the pre-remediation source, 26 of the 38 commit-discovery unit tests fail. All pass after the change.
+
+### Validation (local, Windows, Node 24)
+
+| Command | Result |
+|---|---|
+| `npm run typecheck` | pass |
+| `npm run lint` | pass |
+| `npm test` | 168 tests, 168 pass, 0 fail (was 136) |
+| `npm run test:cli` | 5 pass |
+| `npm run validate:examples` | 2 example policies valid |
+| `npm run build` | pass; bundle verified |
+| `node scripts/verify-bundle.mjs` | bundle verified |
+| `npm run audit:runtime` | 0 vulnerabilities |
+| `git diff --check` | clean |
+
+### Remaining limitations
+
+- Each PR run now makes two `GET /pulls/{n}` requests: one before listing and one after.
+- The double read cannot detect a head that moves away and back to the same SHA during listing (A→B→A). Because the listed set must equal the PR's reported count and contain the head, a mixed set is still rejected unless it happens to match exactly.
+- PRs over 250 commits can no longer be evaluated through the PR path. They must be split or verified another way.
+- The `workflow_run` association logic is covered by mocked tests only. It is not yet confirmed live whether `/commits/{sha}/pulls` returns fork PRs for a fork head commit. If it does not, a fork-PR-triggered `workflow_run` now fails closed rather than evaluating the head commit alone.
+- A push-triggered `workflow_run` with no PR still evaluates the head commit only. This behaviour is unchanged and out of scope.
+- Still outstanding: live re-validation of the corrected implementation, live scenarios B05-06 and B05-07, and external cleanup. B-05 is not fully closed.

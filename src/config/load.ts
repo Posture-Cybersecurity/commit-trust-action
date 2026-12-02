@@ -153,10 +153,10 @@ async function resolveSource(source: string, ctx: PolicyLoadContext, client: Git
     let ref: string | null = null;
     if (ctx.isPullRequestEvent) {
       ref = ctx.baseSha;
-      if (!ref) {
+      if (!ref || !isFullSha(ref)) {
         throw new CommitTrustError(
           'CONFIG_UNSAFE_SOURCE',
-          'Cannot resolve the pull request base commit. Commit Trust will not fall back to the pull request head for its policy.',
+          'The pull request base commit is missing or not a full SHA. Commit Trust will not fall back to the pull request head for its policy.',
         );
       }
     } else if (ctx.eventName === 'push' && ctx.baseSha) {

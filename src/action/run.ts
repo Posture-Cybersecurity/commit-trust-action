@@ -42,6 +42,13 @@ function requireRepository(env: NodeJS.ProcessEnv): { owner: string; name: strin
   return { owner: match[1], name: match[2], slug };
 }
 
+function repositoryIdFrom(env: NodeJS.ProcessEnv): number | null {
+  const raw = env.GITHUB_REPOSITORY_ID;
+  if (raw === undefined || raw === '') return null;
+  if (!/^[1-9][0-9]{0,15}$/.test(raw)) throw new CommitTrustError('INPUT_INVALID', 'GITHUB_REPOSITORY_ID is malformed');
+  return Number(raw);
+}
+
 function readEventPayload(env: NodeJS.ProcessEnv): JsonValue {
   const eventPath = env.GITHUB_EVENT_PATH;
   if (!eventPath) return null;
@@ -74,6 +81,7 @@ function buildContext(
     headSha: discovery?.headSha ?? null,
     commitDiscovery: discovery ? `${discovery.source} (${discovery.shas.length} commits)` : '',
     excludedCommits: discovery?.excluded ?? [],
+    ...(discovery?.pullRequestOrigin ? { pullRequestOrigin: discovery.pullRequestOrigin } : {}),
   };
 }
 
@@ -264,6 +272,7 @@ export async function runAction(deps: RunDependencies = {}): Promise<RunResult> 
       payload,
       owner: repository.owner,
       repo: repository.name,
+      repositoryId: repositoryIdFrom(env),
       client,
       maxCommits: limits.maxCommits,
       logger,
@@ -406,7 +415,12 @@ export async function runAction(deps: RunDependencies = {}): Promise<RunResult> 
     writeOutput('skipped-checks', String(summary.checks.skipped + summary.checks.delegated), env, write);
     writeOutput('report-path', written.jsonPath, env, write);
 
-    if (inputs.postStatus && discovery.headSha && isFullSha(discovery.headSha)) {
+    // A status is only meaningful on a commit whose own commit set was evaluated here.
+    const statusTargetEvaluated = Boolean(discovery.headSha && discovery.shas.includes(discovery.headSha.toLowerCase()));
+    if (inputs.postStatus && discovery.headSha && !statusTargetEvaluated) {
+      logger.warning('Not posting a commit status: the head commit is not part of the evaluated commit set', { headSha: discovery.headSha });
+    }
+    if (inputs.postStatus && discovery.headSha && isFullSha(discovery.headSha) && statusTargetEvaluated) {
       await postCommitStatus({
         client,
         owner: repository.owner,

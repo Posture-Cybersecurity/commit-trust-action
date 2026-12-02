@@ -14975,10 +14975,7 @@ async function listPullRequestCommits(options, prNumber) {
   while (next) {
     const response = await client.get(next, { accept: "application/vnd.github+json" });
     const commits = asArray(response.data) ?? [];
-    for (const commit of commits) {
-      const sha = asString(asObject(commit)?.sha);
-      if (sha && isFullSha(sha)) shas.push(sha);
-    }
+    for (const commit of commits) shas.push(requireApiSha(asObject(commit)?.sha, `pull request ${prNumber} commits`));
     if (shas.length > maxCommits) {
       throw new CommitTrustError(
         "COMMIT_LIMIT_EXCEEDED",
@@ -14998,6 +14995,120 @@ async function listPullRequestCommits(options, prNumber) {
 function commitsLength(shas) {
   return shas.length;
 }
+var PR_COMMITS_API_LIMIT = 250;
+function requireApiSha(value, source) {
+  const sha = asString(value);
+  if (!sha || !isFullSha(sha)) {
+    throw new CommitTrustError("COMMIT_DISCOVERY_FAILED", `GitHub returned a missing or malformed commit SHA from the ${source} API; refusing to drop it and evaluate a partial set.`, {
+      details: { reason: "malformed_api_sha" }
+    });
+  }
+  return sha;
+}
+function identityError(reason, message) {
+  return new CommitTrustError("COMMIT_DISCOVERY_FAILED", message, { details: { reason } });
+}
+function isRepo(fullName, owner, repo) {
+  return Boolean(fullName) && fullName?.toLowerCase() === `${owner}/${repo}`.toLowerCase();
+}
+function assertBaseRepository(repoObj, options, where) {
+  const base = asObject(repoObj);
+  if (!base) throw identityError("base_repository_missing", `${where} has no base repository; cannot confirm it belongs to ${options.owner}/${options.repo}.`);
+  const fullName = asString(base.full_name);
+  const url = asString(base.url);
+  const nameMatches = fullName ? isRepo(fullName, options.owner, options.repo) : Boolean(url && url.toLowerCase().endsWith(`/repos/${options.owner}/${options.repo}`.toLowerCase()));
+  if (!nameMatches) {
+    throw identityError("base_repository_mismatch", `${where} targets ${fullName ?? url ?? "an unknown repository"}, not ${options.owner}/${options.repo}.`);
+  }
+  if (options.repositoryId != null && base.id !== options.repositoryId) {
+    throw identityError("base_repository_id_mismatch", `${where} base repository ID does not match GITHUB_REPOSITORY_ID for ${options.owner}/${options.repo}.`);
+  }
+}
+async function readPullRequest(options, prNumber) {
+  const { client, owner, repo } = options;
+  const response = await client.get(`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls/${prNumber}`, {
+    accept: "application/vnd.github+json"
+  });
+  const pr = asObject(response.data);
+  if (!pr || pr.number !== prNumber) throw identityError("pull_request_mismatch", `GitHub returned metadata that does not match pull request ${prNumber}.`);
+  assertBaseRepository(getPath(pr, "base", "repo"), options, `Pull request ${prNumber}`);
+  const baseSha = asString(getPath(pr, "base", "sha"));
+  const headSha = asString(getPath(pr, "head", "sha"));
+  if (!baseSha || !isFullSha(baseSha)) throw identityError("malformed_base_sha", `Pull request ${prNumber} has a missing or malformed base SHA.`);
+  if (!headSha || !isFullSha(headSha)) throw identityError("malformed_head_sha", `Pull request ${prNumber} has a missing or malformed head SHA.`);
+  const commits = pr.commits;
+  if (typeof commits !== "number" || !Number.isInteger(commits) || commits < 1) {
+    throw identityError("commit_count_missing", `Pull request ${prNumber} did not report a valid commit count; completeness cannot be verified.`);
+  }
+  const headRepo = asObject(getPath(pr, "head", "repo"));
+  return {
+    baseSha: baseSha.toLowerCase(),
+    headSha: headSha.toLowerCase(),
+    commits,
+    headRepository: asString(headRepo?.full_name),
+    fork: typeof headRepo?.fork === "boolean" ? headRepo.fork : null
+  };
+}
+async function validatedPullRequestCommits(options, prNumber, expectedHead) {
+  const head = expectedHead.toLowerCase();
+  const before = await readPullRequest(options, prNumber);
+  if (before.headSha !== head) {
+    throw identityError(
+      "stale_head",
+      `Pull request ${prNumber} head is now ${before.headSha}, but this run was triggered for ${head}. Refusing to evaluate or report on a different commit set; the run for the current head evaluates it.`
+    );
+  }
+  if (before.commits > PR_COMMITS_API_LIMIT) {
+    throw new CommitTrustError(
+      "COMMIT_LIMIT_EXCEEDED",
+      `Pull request ${prNumber} has ${before.commits} commits, but GitHub's pull request commits API returns at most ${PR_COMMITS_API_LIMIT}. The complete set cannot be retrieved, so Commit Trust refuses to evaluate it; split the pull request.`,
+      { details: { reason: "github_api_limit", commits: before.commits, apiLimit: PR_COMMITS_API_LIMIT } }
+    );
+  }
+  if (before.commits > options.maxCommits) {
+    throw new CommitTrustError(
+      "COMMIT_LIMIT_EXCEEDED",
+      `Pull request ${prNumber} has ${before.commits} commits, more than max_commits=${options.maxCommits}. Commit Trust refuses to evaluate a partial commit set; raise limits.max_commits or split the pull request.`,
+      { details: { maxCommits: options.maxCommits } }
+    );
+  }
+  const shas = dedupe(await listPullRequestCommits(options, prNumber));
+  if (shas.length !== before.commits) {
+    throw identityError(
+      "commit_count_mismatch",
+      `Pull request ${prNumber} reports ${before.commits} commits but the commits API returned ${shas.length} distinct commits. Refusing to evaluate an incomplete or inconsistent set.`
+    );
+  }
+  if (!shas.includes(head)) {
+    throw identityError("head_not_in_commit_set", `The commit list for pull request ${prNumber} does not contain its head ${head}.`);
+  }
+  const after = await readPullRequest(options, prNumber);
+  if (after.headSha !== before.headSha || after.commits !== before.commits) {
+    throw identityError(
+      "head_changed_during_discovery",
+      `Pull request ${prNumber} changed while its commits were being listed (head ${before.headSha} -> ${after.headSha}). Refusing to evaluate a set that may mix two heads.`
+    );
+  }
+  return { shas, state: before };
+}
+function pullRequestCandidate(pr, options, headSha) {
+  const obj2 = asObject(pr);
+  if (!obj2 || typeof obj2.number !== "number") return null;
+  if (asString(getPath(obj2, "head", "sha"))?.toLowerCase() !== headSha) return null;
+  try {
+    assertBaseRepository(getPath(obj2, "base", "repo"), options, `Pull request ${obj2.number}`);
+  } catch {
+    return null;
+  }
+  return obj2.number;
+}
+function single(candidates, where) {
+  const unique2 = [...new Set(candidates)];
+  if (unique2.length > 1) {
+    throw identityError("ambiguous_pull_request", `${where} matches more than one pull request (${unique2.join(", ")}); refusing to guess which commit set to verify.`);
+  }
+  return unique2[0] ?? null;
+}
 async function listCompareCommits(options, before, after) {
   const { client, owner, repo, maxCommits } = options;
   const shas = [];
@@ -15014,10 +15125,7 @@ async function listCompareCommits(options, before, after) {
         { details: { total, maxCommits } }
       );
     }
-    for (const commit of asArray(response.data?.commits) ?? []) {
-      const sha = asString(asObject(commit)?.sha);
-      if (sha && isFullSha(sha)) shas.push(sha);
-    }
+    for (const commit of asArray(response.data?.commits) ?? []) shas.push(requireApiSha(asObject(commit)?.sha, "compare"));
     next = GitHubClient.parseNextLink(response.headers.get("link"));
     page += 1;
     if (page > 1e3) throw new CommitTrustError("COMMIT_DISCOVERY_FAILED", "Compare pagination did not terminate");
@@ -15064,56 +15172,66 @@ async function discoverCommits(options) {
   if (eventName === "pull_request") {
     const prNumber = getPullRequestNumber(payload);
     if (!prNumber) throw new CommitTrustError("COMMIT_DISCOVERY_FAILED", "pull_request event is missing pull_request.number");
+    assertBaseRepository(getPath(payload, "pull_request", "base", "repo"), options, `The pull_request event for #${prNumber}`);
     const baseSha = asString(getPath(payload, "pull_request", "base", "sha"));
     const headSha = asString(getPath(payload, "pull_request", "head", "sha"));
-    const shas = await listPullRequestCommits(options, prNumber);
+    if (!baseSha || !isFullSha(baseSha)) throw identityError("malformed_base_sha", "pull_request event has a missing or malformed base SHA.");
+    if (!headSha || !isFullSha(headSha)) throw identityError("malformed_head_sha", "pull_request event has a missing or malformed head SHA.");
+    const { shas, state } = await validatedPullRequestCommits(options, prNumber, headSha);
     logger.debug("Discovered pull request commits", { prNumber, count: shas.length });
     return {
-      shas: dedupe(shas),
+      shas,
       source: "pull_request_commits_api",
       baseSha,
-      headSha,
+      headSha: state.headSha,
       pullRequestNumber: prNumber,
       notes: ["Commit set came from the pull request commits API, not from the checked-out git history."],
-      excluded: []
+      excluded: [],
+      pullRequestOrigin: { headRepository: state.headRepository, fork: state.fork }
     };
   }
   if (eventName === "workflow_run") {
-    const headSha = asString(getPath(payload, "workflow_run", "head_sha"));
-    let prNumber = getPullRequestNumber(payload);
-    let baseSha = null;
-    if (!prNumber && headSha) {
+    const rawHead = asString(getPath(payload, "workflow_run", "head_sha"));
+    if (!rawHead || !isFullSha(rawHead)) throw identityError("malformed_head_sha", "workflow_run event has a missing or malformed head_sha.");
+    const headSha = rawHead.toLowerCase();
+    const runRepository = asString(getPath(payload, "workflow_run", "repository", "full_name"));
+    if (!isRepo(runRepository, owner, repo)) {
+      throw identityError("base_repository_mismatch", `workflow_run belongs to ${runRepository ?? "an unknown repository"}, not ${owner}/${repo}.`);
+    }
+    let prNumber = single(
+      (asArray(getPath(payload, "workflow_run", "pull_requests")) ?? []).map((pr) => pullRequestCandidate(pr, options, headSha)).filter((n) => n !== null),
+      "workflow_run.pull_requests"
+    );
+    if (!prNumber) {
       const response = await client.get(
         `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/commits/${encodeURIComponent(headSha)}/pulls`,
         { accept: "application/vnd.github+json" }
       );
-      const pulls = asArray(response.data) ?? [];
-      const first = asObject(pulls[0]);
-      const number = first?.number;
-      if (typeof number === "number") {
-        prNumber = number;
-        baseSha = asString(asObject(first?.base)?.sha);
-        notes.push("Pull request resolved from the head commit because workflow_run did not include it.");
-      }
+      prNumber = single(
+        (asArray(response.data) ?? []).filter((pr) => asObject(pr)?.state === "open").map((pr) => pullRequestCandidate(pr, options, headSha)).filter((n) => n !== null),
+        `Head commit ${headSha}`
+      );
+      if (prNumber) notes.push("Pull request resolved from the head commit because workflow_run did not include it.");
     }
     if (prNumber) {
-      if (!baseSha) {
-        const pr = await client.get(`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls/${prNumber}`);
-        baseSha = asString(getPath(pr.data, "base", "sha"));
-      }
-      const shas = await listPullRequestCommits(options, prNumber);
+      const { shas, state } = await validatedPullRequestCommits(options, prNumber, headSha);
       return {
-        shas: dedupe(shas),
+        shas,
         source: "pull_request_commits_api",
-        baseSha,
+        baseSha: state.baseSha,
         headSha,
         pullRequestNumber: prNumber,
         notes,
-        excluded: []
+        excluded: [],
+        pullRequestOrigin: { headRepository: state.headRepository, fork: state.fork }
       };
     }
-    if (!headSha) {
-      throw new CommitTrustError("COMMIT_DISCOVERY_FAILED", "workflow_run event has no pull request and no head_sha; pass commit-shas explicitly.");
+    const triggeringEvent = asString(getPath(payload, "workflow_run", "event"));
+    if (triggeringEvent === "pull_request" || triggeringEvent === "pull_request_target") {
+      throw identityError(
+        "pull_request_unresolved",
+        `workflow_run was triggered by ${triggeringEvent} but exactly one open pull request in ${owner}/${repo} with head ${headSha} could not be identified. Refusing to fall back to the head commit alone.`
+      );
     }
     notes.push("No pull request was found; evaluating the workflow_run head commit only.");
     return {
@@ -15981,10 +16099,10 @@ async function resolveSource(source, ctx, client) {
     let ref2 = null;
     if (ctx.isPullRequestEvent) {
       ref2 = ctx.baseSha;
-      if (!ref2) {
+      if (!ref2 || !isFullSha(ref2)) {
         throw new CommitTrustError(
           "CONFIG_UNSAFE_SOURCE",
-          "Cannot resolve the pull request base commit. Commit Trust will not fall back to the pull request head for its policy."
+          "The pull request base commit is missing or not a full SHA. Commit Trust will not fall back to the pull request head for its policy."
         );
       }
     } else if (ctx.eventName === "push" && ctx.baseSha) {
@@ -17450,6 +17568,12 @@ function requireRepository(env) {
   }
   return { owner: match[1], name: match[2], slug };
 }
+function repositoryIdFrom(env) {
+  const raw = env.GITHUB_REPOSITORY_ID;
+  if (raw === void 0 || raw === "") return null;
+  if (!/^[1-9][0-9]{0,15}$/.test(raw)) throw new CommitTrustError("INPUT_INVALID", "GITHUB_REPOSITORY_ID is malformed");
+  return Number(raw);
+}
 function readEventPayload(env) {
   const eventPath = env.GITHUB_EVENT_PATH;
   if (!eventPath) return null;
@@ -17475,7 +17599,8 @@ function buildContext(env, repository, eventName, discovery) {
     baseSha: discovery?.baseSha ?? null,
     headSha: discovery?.headSha ?? null,
     commitDiscovery: discovery ? `${discovery.source} (${discovery.shas.length} commits)` : "",
-    excludedCommits: discovery?.excluded ?? []
+    excludedCommits: discovery?.excluded ?? [],
+    ...discovery?.pullRequestOrigin ? { pullRequestOrigin: discovery.pullRequestOrigin } : {}
   };
 }
 function writeOutput(name, value, env, write) {
@@ -17650,6 +17775,7 @@ async function runAction(deps = {}) {
       payload,
       owner: repository.owner,
       repo: repository.name,
+      repositoryId: repositoryIdFrom(env),
       client,
       maxCommits: limits.maxCommits,
       logger,
@@ -17781,7 +17907,11 @@ async function runAction(deps = {}) {
     writeOutput("failed-commits", String(summary.failedCommits), env, write);
     writeOutput("skipped-checks", String(summary.checks.skipped + summary.checks.delegated), env, write);
     writeOutput("report-path", written.jsonPath, env, write);
-    if (inputs.postStatus && discovery.headSha && isFullSha(discovery.headSha)) {
+    const statusTargetEvaluated = Boolean(discovery.headSha && discovery.shas.includes(discovery.headSha.toLowerCase()));
+    if (inputs.postStatus && discovery.headSha && !statusTargetEvaluated) {
+      logger.warning("Not posting a commit status: the head commit is not part of the evaluated commit set", { headSha: discovery.headSha });
+    }
+    if (inputs.postStatus && discovery.headSha && isFullSha(discovery.headSha) && statusTargetEvaluated) {
       await postCommitStatus({
         client,
         owner: repository.owner,
