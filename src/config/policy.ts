@@ -2,6 +2,7 @@ import Ajv, { type ErrorObject, type ValidateFunction } from 'ajv';
 import schema from '../../schema/commit-trust.schema.json';
 import { CommitTrustError } from '../errors.js';
 import { parseDomain } from '../lib/domain.js';
+import { parseEmail } from '../lib/email.js';
 import type { CommitTrustPolicy, FailureAction, NormalizedBotException, NormalizedEmailException } from './types.js';
 
 const ajv = new Ajv({ allErrors: true, strict: false, allowUnionTypes: true });
@@ -42,6 +43,8 @@ const FAILURE_DEFAULTS: Record<string, FailureAction> = {
   non_member: 'fail',
   membership_unavailable: 'fail',
   verification_unavailable: 'fail',
+  unauthorized_developer: 'fail',
+  developer_authorization_unavailable: 'fail',
 };
 
 export function formatSchemaErrors(errors: ErrorObject[] | null | undefined): string[] {
@@ -81,6 +84,9 @@ export function normalizePolicy(raw: unknown): CommitTrustPolicy {
   const domain = obj(root.domain_verification) ?? {};
   const challenge = obj(domain.challenge) ?? {};
   const membership = obj(root.github_membership) ?? {};
+  const authorization = obj(root.developer_authorization) ?? {};
+  const authorizationAllowlist = obj(authorization.allowlist) ?? {};
+  const authorizationTeam = obj(authorization.github_team) ?? {};
   const exceptions = obj(root.exceptions) ?? {};
   const pullRequests = obj(root.pull_requests) ?? {};
   const failurePolicyRaw = obj(root.failure_policy) ?? {};
@@ -180,6 +186,18 @@ export function normalizePolicy(raw: unknown): CommitTrustPolicy {
       teams: unique(strArray(membership.teams)),
       requireActiveState: bool(membership.require_active_state, true),
     },
+    developerAuthorization: {
+      required: bool(authorization.required, false),
+      model: authorization.model === 'allowlist' || authorization.model === 'github_team' ? authorization.model : null,
+      allowlist: {
+        githubUsers: unique(strArray(authorizationAllowlist.github_users).map((login) => login.toLowerCase())),
+        emails: unique(strArray(authorizationAllowlist.emails).map(canonicalAllowlistEmail)),
+      },
+      githubTeam: {
+        organization: typeof authorizationTeam.organization === 'string' ? authorizationTeam.organization : null,
+        team: typeof authorizationTeam.team === 'string' ? authorizationTeam.team : null,
+      },
+    },
     exceptions: {
       allowedBots,
       allowedEmails: allowedEmailExceptions,
@@ -208,6 +226,21 @@ export function normalizePolicy(raw: unknown): CommitTrustPolicy {
 
 function unique(values: string[]): string[] {
   return [...new Set(values)];
+}
+
+/**
+ * Canonical form used on both sides of a developer-allowlist email match. An
+ * entry the strict commit-email parser would reject can never match, so it is
+ * a configuration error rather than a silently dead entry.
+ */
+export function canonicalAllowlistEmail(value: string): string {
+  try {
+    return parseEmail(value.trim()).address.toLowerCase();
+  } catch (error) {
+    throw new CommitTrustError('CONFIG_INVALID', `developer_authorization.allowlist.emails entry "${value}" is not a valid email address: ${(error as Error).message}`, {
+      cause: error,
+    });
+  }
 }
 
 /**
@@ -304,6 +337,32 @@ function assertSemantics(policy: CommitTrustPolicy): void {
   }
   if (policy.githubMembership.required && ignored('non_member')) {
     problems.push('non_member cannot be "ignore" when github_membership.required is true');
+  }
+
+  const auth = policy.developerAuthorization;
+  if (auth.required) {
+    if (!auth.model) {
+      problems.push('developer_authorization.model must be "allowlist" or "github_team" when developer_authorization.required is true');
+    }
+    if (auth.model === 'allowlist' && auth.allowlist.githubUsers.length === 0 && auth.allowlist.emails.length === 0) {
+      problems.push('developer_authorization.allowlist must list at least one github_users or emails entry; an empty allowlist would authorise nobody');
+    }
+    if (auth.model === 'github_team') {
+      if (!auth.githubTeam.organization) problems.push('developer_authorization.github_team.organization is required for the github_team model');
+      if (!auth.githubTeam.team) problems.push('developer_authorization.github_team.team is required for the github_team model');
+      const membershipOrg = policy.githubMembership.organization;
+      if (membershipOrg && auth.githubTeam.organization && membershipOrg.toLowerCase() !== auth.githubTeam.organization.toLowerCase()) {
+        problems.push(
+          `developer_authorization.github_team.organization (${auth.githubTeam.organization}) must match github_membership.organization (${membershipOrg})`,
+        );
+      }
+    }
+    if (!policy.identity.verifyAuthor && !policy.identity.verifyCommitter && !policy.identity.verifySigner) {
+      problems.push('developer_authorization.required is true but no identity role is evaluated; authorisation would not be asserted');
+    }
+    if (ignored('unauthorized_developer') || ignored('developer_authorization_unavailable')) {
+      problems.push('developer authorisation failure actions cannot be "ignore" when developer_authorization.required is true');
+    }
   }
 
   if (problems.length > 0) {

@@ -27,6 +27,11 @@ export function requiredEngines(policy: CommitTrustPolicy): EngineId[] {
   }
   if (policy.domainVerification.required) required.push('domain');
   if (policy.githubMembership.required) required.push('membership');
+  if (policy.developerAuthorization.required) {
+    // Authorisation reads identities from the identity engine; Model C also needs the App client of the membership engine.
+    if (!required.includes('identity')) required.push('identity');
+    if (policy.developerAuthorization.model === 'github_team' && !required.includes('membership')) required.push('membership');
+  }
   return required;
 }
 

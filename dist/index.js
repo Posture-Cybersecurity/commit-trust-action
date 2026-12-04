@@ -14933,6 +14933,114 @@ var MembershipChecker = class {
   }
 };
 
+// src/github/team.ts
+var TeamAuthorizer = class {
+  constructor(options) {
+    this.options = options;
+  }
+  team = null;
+  members = /* @__PURE__ */ new Map();
+  check(login) {
+    const key = login.toLowerCase();
+    let pending = this.members.get(key);
+    if (!pending) {
+      pending = this.evaluate(login);
+      this.members.set(key, pending);
+    }
+    return pending;
+  }
+  async evaluate(login) {
+    const { client, organization, team } = this.options;
+    const base = {
+      login,
+      organization,
+      team,
+      teamId: null,
+      status: "TEAM_AUTHORIZATION_UNAVAILABLE",
+      state: "unavailable",
+      message: ""
+    };
+    if (!client) {
+      return {
+        ...base,
+        message: this.options.unavailableReason ?? "GitHub App credentials are not configured, so team membership cannot be verified. Configure github-app-id, github-app-installation-id and github-app-private-key."
+      };
+    }
+    this.team ??= this.resolveTeam(client);
+    const resolved = await this.team;
+    if (!resolved.ok) return { ...base, message: resolved.message };
+    try {
+      const response = await client.get(
+        `/orgs/${encodeURIComponent(organization)}/teams/${encodeURIComponent(team)}/memberships/${encodeURIComponent(login)}`,
+        { allowStatus: [404] }
+      );
+      if (response.status === 404) {
+        return {
+          ...base,
+          teamId: resolved.id,
+          status: "NOT_A_TEAM_MEMBER",
+          state: "absent",
+          message: `${login} is not a member of team ${organization}/${team}.`
+        };
+      }
+      const state = response.data?.state;
+      if (state === "active") {
+        this.options.logger.debug("Team membership verified", { login, organization, team });
+        return {
+          ...base,
+          teamId: resolved.id,
+          status: "TEAM_AUTHORIZED",
+          state: "active",
+          message: `${login} is an active member of team ${organization}/${team}.`
+        };
+      }
+      if (state === "pending") {
+        return {
+          ...base,
+          teamId: resolved.id,
+          status: "TEAM_MEMBERSHIP_PENDING",
+          state: "pending",
+          message: `${login} has a pending invitation to team ${organization}/${team}; pending is not active membership.`
+        };
+      }
+      return { ...base, teamId: resolved.id, message: `Team membership for ${login} returned an unrecognised state; authorisation is not verified.` };
+    } catch (error) {
+      return { ...base, teamId: resolved.id, message: `Team membership lookup for ${login} could not be completed: ${describe(error)}` };
+    }
+  }
+  async resolveTeam(client) {
+    const { organization, team } = this.options;
+    try {
+      const response = await client.get(`/orgs/${encodeURIComponent(organization)}/teams/${encodeURIComponent(team)}`, {
+        allowStatus: [404]
+      });
+      if (response.status === 404) {
+        return {
+          ok: false,
+          message: `Team ${organization}/${team} was not found or is not visible to the GitHub App. Check the team slug and that the App is installed on ${organization}.`
+        };
+      }
+      const data = response.data;
+      const ownerLogin = typeof data?.organization?.login === "string" ? data.organization.login : null;
+      if (!ownerLogin || ownerLogin.toLowerCase() !== organization.toLowerCase() || data?.slug !== team || typeof data?.id !== "number") {
+        return {
+          ok: false,
+          message: `GitHub returned a team that does not match ${organization}/${team}; authorisation is not verified.`
+        };
+      }
+      return { ok: true, id: data.id };
+    } catch (error) {
+      return { ok: false, message: `Team ${organization}/${team} could not be resolved: ${describe(error)}` };
+    }
+  }
+};
+function describe(error) {
+  if (error instanceof CommitTrustError && error.code === "API_FORBIDDEN") {
+    return 'access denied (403). The GitHub App needs the Organization permission "Members: read" and must be installed on the organisation.';
+  }
+  return errorMessage(error);
+}
+
 // src/github/commits.ts
 var PER_PAGE = 100;
 function dedupe(shas) {
@@ -15352,6 +15460,7 @@ var commit_trust_schema_default = {
     identity: { $ref: "#/definitions/identity" },
     domain_verification: { $ref: "#/definitions/domainVerification" },
     github_membership: { $ref: "#/definitions/githubMembership" },
+    developer_authorization: { $ref: "#/definitions/developerAuthorization" },
     exceptions: { $ref: "#/definitions/exceptions" },
     pull_requests: { $ref: "#/definitions/pullRequests" },
     failure_policy: { $ref: "#/definitions/failurePolicy" },
@@ -15518,6 +15627,60 @@ var commit_trust_schema_default = {
         }
       }
     },
+    developerAuthorization: {
+      type: "object",
+      additionalProperties: false,
+      description: "Independent developer-authorisation control. When required, every evaluated author, committer and signer must be an authorised developer IN ADDITION to every other configured check. Domain, email or user identity allowlists and email exceptions never satisfy it. Configured bot exceptions (GitHub type Bot only) are skipped.",
+      properties: {
+        required: {
+          type: "boolean",
+          default: false,
+          description: "Enforce developer authorisation. When false the block is not evaluated and v0.1.0 behaviour is unchanged."
+        },
+        model: {
+          enum: ["allowlist", "github_team"],
+          description: "allowlist (Model B): explicit GitHub users and verified emails in this policy. github_team (Model C): active membership of one GitHub Team, read through the customer-owned GitHub App."
+        },
+        allowlist: {
+          type: "object",
+          additionalProperties: false,
+          description: "Model B. An identity is authorised when its GitHub-linked login is in github_users, or its GitHub-linked email is in emails. An identity GitHub did not link to an account is never authorised.",
+          properties: {
+            github_users: {
+              type: "array",
+              items: { $ref: "#/definitions/githubLogin" },
+              uniqueItems: true,
+              default: [],
+              description: "GitHub logins, matched case-insensitively against the account GitHub linked to the commit."
+            },
+            emails: {
+              type: "array",
+              items: { $ref: "#/definitions/email" },
+              uniqueItems: true,
+              default: [],
+              description: "Exact email addresses, matched case-insensitively. Only counts when GitHub linked the address to an account, which it does only for verified addresses."
+            }
+          }
+        },
+        github_team: {
+          type: "object",
+          additionalProperties: false,
+          description: "Model C. Requires the GitHub App permission Organization > Members: read.",
+          properties: {
+            organization: {
+              type: "string",
+              pattern: "^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$",
+              description: "Organisation that owns the team. Must match github_membership.organization when that is set."
+            },
+            team: {
+              type: "string",
+              pattern: "^[a-z0-9][a-z0-9-]{0,99}$",
+              description: "Team slug (as in the team URL), e.g. commit-trusted-developers. Members of child teams count, as GitHub reports them as team members."
+            }
+          }
+        }
+      }
+    },
     exceptions: {
       type: "object",
       additionalProperties: false,
@@ -15563,7 +15726,9 @@ var commit_trust_schema_default = {
         unverified_domain: { $ref: "#/definitions/failureAction" },
         non_member: { $ref: "#/definitions/failureAction" },
         membership_unavailable: { $ref: "#/definitions/failureAction" },
-        verification_unavailable: { $ref: "#/definitions/failureAction" }
+        verification_unavailable: { $ref: "#/definitions/failureAction" },
+        unauthorized_developer: { $ref: "#/definitions/failureAction" },
+        developer_authorization_unavailable: { $ref: "#/definitions/failureAction" }
       }
     },
     limits: {
@@ -15687,6 +15852,29 @@ function matchAllowedDomain(candidate, allowed, allowSubdomains) {
   return null;
 }
 
+// src/lib/email.ts
+var LOCAL = /^[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+)*$/;
+function parseEmail(input) {
+  if (typeof input !== "string") throw new Error("email must be a string");
+  if (input.length === 0 || input.length > 254) throw new Error("email length is invalid");
+  if (/[\s\u0000-\u001f\u007f]/.test(input)) throw new Error("email contains whitespace or control characters");
+  if (input.includes(",")) throw new Error("email contains a comma");
+  const at = input.lastIndexOf("@");
+  if (at <= 0 || at === input.length - 1) throw new Error("email must contain a local part and a domain");
+  const local = input.slice(0, at);
+  const rawDomain = input.slice(at + 1);
+  if (local.includes("@")) throw new Error("email contains more than one @");
+  if (local.length > 64) throw new Error("email local part is too long");
+  if (!LOCAL.test(local)) throw new Error("email local part is not valid");
+  const domain = parseDomain(rawDomain).ascii;
+  return { address: `${local}@${domain}`, local, domain, rawDomain: rawDomain.toLowerCase() };
+}
+function redactEmail(input) {
+  const at = input.lastIndexOf("@");
+  if (at <= 0) return "***";
+  return `***@${input.slice(at + 1)}`;
+}
+
 // src/config/policy.ts
 var ajv = new import_ajv.default({ allErrors: true, strict: false, allowUnionTypes: true });
 var validateFn = ajv.compile(commit_trust_schema_default);
@@ -15715,7 +15903,9 @@ var FAILURE_DEFAULTS = {
   unverified_domain: "fail",
   non_member: "fail",
   membership_unavailable: "fail",
-  verification_unavailable: "fail"
+  verification_unavailable: "fail",
+  unauthorized_developer: "fail",
+  developer_authorization_unavailable: "fail"
 };
 function formatSchemaErrors(errors) {
   if (!errors) return [];
@@ -15745,6 +15935,9 @@ function normalizePolicy(raw) {
   const domain = obj(root.domain_verification) ?? {};
   const challenge = obj(domain.challenge) ?? {};
   const membership = obj(root.github_membership) ?? {};
+  const authorization = obj(root.developer_authorization) ?? {};
+  const authorizationAllowlist = obj(authorization.allowlist) ?? {};
+  const authorizationTeam = obj(authorization.github_team) ?? {};
   const exceptions = obj(root.exceptions) ?? {};
   const pullRequests = obj(root.pull_requests) ?? {};
   const failurePolicyRaw = obj(root.failure_policy) ?? {};
@@ -15837,6 +16030,18 @@ function normalizePolicy(raw) {
       teams: unique(strArray(membership.teams)),
       requireActiveState: bool(membership.require_active_state, true)
     },
+    developerAuthorization: {
+      required: bool(authorization.required, false),
+      model: authorization.model === "allowlist" || authorization.model === "github_team" ? authorization.model : null,
+      allowlist: {
+        githubUsers: unique(strArray(authorizationAllowlist.github_users).map((login) => login.toLowerCase())),
+        emails: unique(strArray(authorizationAllowlist.emails).map(canonicalAllowlistEmail))
+      },
+      githubTeam: {
+        organization: typeof authorizationTeam.organization === "string" ? authorizationTeam.organization : null,
+        team: typeof authorizationTeam.team === "string" ? authorizationTeam.team : null
+      }
+    },
     exceptions: {
       allowedBots,
       allowedEmails: allowedEmailExceptions
@@ -15863,6 +16068,15 @@ function normalizePolicy(raw) {
 }
 function unique(values) {
   return [...new Set(values)];
+}
+function canonicalAllowlistEmail(value) {
+  try {
+    return parseEmail(value.trim()).address.toLowerCase();
+  } catch (error) {
+    throw new CommitTrustError("CONFIG_INVALID", `developer_authorization.allowlist.emails entry "${value}" is not a valid email address: ${error.message}`, {
+      cause: error
+    });
+  }
 }
 function assertSemantics(policy) {
   const problems = [];
@@ -15925,6 +16139,31 @@ function assertSemantics(policy) {
   }
   if (policy.githubMembership.required && ignored("non_member")) {
     problems.push('non_member cannot be "ignore" when github_membership.required is true');
+  }
+  const auth = policy.developerAuthorization;
+  if (auth.required) {
+    if (!auth.model) {
+      problems.push('developer_authorization.model must be "allowlist" or "github_team" when developer_authorization.required is true');
+    }
+    if (auth.model === "allowlist" && auth.allowlist.githubUsers.length === 0 && auth.allowlist.emails.length === 0) {
+      problems.push("developer_authorization.allowlist must list at least one github_users or emails entry; an empty allowlist would authorise nobody");
+    }
+    if (auth.model === "github_team") {
+      if (!auth.githubTeam.organization) problems.push("developer_authorization.github_team.organization is required for the github_team model");
+      if (!auth.githubTeam.team) problems.push("developer_authorization.github_team.team is required for the github_team model");
+      const membershipOrg = policy.githubMembership.organization;
+      if (membershipOrg && auth.githubTeam.organization && membershipOrg.toLowerCase() !== auth.githubTeam.organization.toLowerCase()) {
+        problems.push(
+          `developer_authorization.github_team.organization (${auth.githubTeam.organization}) must match github_membership.organization (${membershipOrg})`
+        );
+      }
+    }
+    if (!policy.identity.verifyAuthor && !policy.identity.verifyCommitter && !policy.identity.verifySigner) {
+      problems.push("developer_authorization.required is true but no identity role is evaluated; authorisation would not be asserted");
+    }
+    if (ignored("unauthorized_developer") || ignored("developer_authorization_unavailable")) {
+      problems.push('developer authorisation failure actions cannot be "ignore" when developer_authorization.required is true');
+    }
   }
   if (problems.length > 0) {
     throw new CommitTrustError("CONFIG_INVALID", `Policy is not secure or complete: ${problems.join("; ")}`, {
@@ -16301,6 +16540,10 @@ function requiredEngines(policy) {
   }
   if (policy.domainVerification.required) required.push("domain");
   if (policy.githubMembership.required) required.push("membership");
+  if (policy.developerAuthorization.required) {
+    if (!required.includes("identity")) required.push("identity");
+    if (policy.developerAuthorization.model === "github_team" && !required.includes("membership")) required.push("membership");
+  }
   return required;
 }
 function summarize(input) {
@@ -16521,6 +16764,81 @@ async function digest(value) {
   return createHash2("sha256").update(value, "utf8").digest("hex").slice(0, 16);
 }
 
+// src/identity/authorization.ts
+function statusFor(action) {
+  if ((action ?? "fail") === "fail") return "failed";
+  return action === "warn" ? "warned" : "skipped";
+}
+async function evaluateDeveloperAuthorization(evaluation, policy, subject, teamAuthorizer) {
+  const auth = policy.developerAuthorization;
+  const role = evaluation.role;
+  const engine = auth.model === "github_team" ? "membership" : "identity";
+  const base = { id: `authorization.${role}`, engine, subject };
+  const failed = (code, message, detail) => ({
+    ...base,
+    status: statusFor(policy.failurePolicy.unauthorized_developer),
+    code,
+    failureKey: "unauthorized_developer",
+    message,
+    detail
+  });
+  if (evaluation.matchedBy === "allowed_bot") {
+    return {
+      ...base,
+      status: "skipped",
+      code: "DEVELOPER_AUTHORIZATION_BOT_EXCEPTION",
+      message: `Developer authorisation does not apply to ${evaluation.githubLogin}, an explicitly configured bot exception.`
+    };
+  }
+  const login = evaluation.githubLogin;
+  if (!login) {
+    return failed(
+      "DEVELOPER_IDENTITY_UNVERIFIED",
+      `The ${role} is not linked by GitHub to an account (unverified or unknown email), so it cannot be an authorised developer.`
+    );
+  }
+  if (auth.model === "allowlist") {
+    if (auth.allowlist.githubUsers.includes(login.toLowerCase())) {
+      return { ...base, status: "passed", code: "DEVELOPER_AUTHORIZED", message: `${login} is on the developer allowlist.`, detail: { model: "allowlist", matchedBy: "github_user", login } };
+    }
+    const email = canonicalEmail(evaluation);
+    if (email && auth.allowlist.emails.includes(email)) {
+      return {
+        ...base,
+        status: "passed",
+        code: "DEVELOPER_AUTHORIZED",
+        message: `The ${role} email is on the developer allowlist and GitHub linked it to ${login}.`,
+        detail: { model: "allowlist", matchedBy: "email", login }
+      };
+    }
+    return failed("DEVELOPER_NOT_AUTHORIZED", `${login} (${role}) is not on the developer allowlist.`, { model: "allowlist", login });
+  }
+  if (auth.model === "github_team" && teamAuthorizer) {
+    const team = await teamAuthorizer.check(login);
+    const detail = { model: "github_team", login, organization: team.organization, team: team.team, teamId: team.teamId, state: team.state };
+    if (team.status === "TEAM_AUTHORIZED") return { ...base, status: "passed", code: "DEVELOPER_AUTHORIZED", message: team.message, detail };
+    if (team.status === "TEAM_AUTHORIZATION_UNAVAILABLE") {
+      return { ...base, status: "unavailable", code: "DEVELOPER_AUTHORIZATION_UNAVAILABLE", failureKey: "developer_authorization_unavailable", message: team.message, detail };
+    }
+    return failed(team.status, team.message, detail);
+  }
+  return {
+    ...base,
+    status: "unavailable",
+    code: "DEVELOPER_AUTHORIZATION_UNAVAILABLE",
+    failureKey: "developer_authorization_unavailable",
+    message: "Developer authorisation is required but could not be evaluated."
+  };
+}
+function canonicalEmail(evaluation) {
+  if (!evaluation.emailValid || !evaluation.email) return null;
+  try {
+    return canonicalAllowlistEmail(evaluation.email);
+  } catch {
+    return null;
+  }
+}
+
 // src/signature/evaluate.ts
 var REASON_MAP = {
   valid: "VERIFIED",
@@ -16566,7 +16884,7 @@ function signedAuthorEmailFromPayload(payload) {
   const line = /^author\s+.+?<([^<>\s]+@[^<>\s]+)>/m.exec(payload);
   return line?.[1]?.trim().toLowerCase() ?? null;
 }
-function statusFor(action) {
+function statusFor2(action) {
   if (action === "fail") return "failed";
   if (action === "warn") return "warned";
   return "skipped";
@@ -16647,7 +16965,7 @@ function evaluateSignature(verification, policy, subject) {
         id: "signature.verified",
         engine: "signature",
         subject,
-        status: statusFor(policy.failurePolicy.unsigned_commit ?? "fail"),
+        status: statusFor2(policy.failurePolicy.unsigned_commit ?? "fail"),
         code: "UNSIGNED_COMMIT",
         failureKey: "unsigned_commit",
         message: "The commit is not signed."
@@ -16669,7 +16987,7 @@ function evaluateSignature(verification, policy, subject) {
         id: "signature.verified",
         engine: "signature",
         subject,
-        status: statusFor(policy.failurePolicy.invalid_signature ?? "fail"),
+        status: statusFor2(policy.failurePolicy.invalid_signature ?? "fail"),
         code: "UNSUPPORTED_SIGNATURE",
         failureKey: "invalid_signature",
         message: `GitHub does not support or recognise this signature type (reason: ${result.githubReason ?? "unknown"}).`
@@ -16680,7 +16998,7 @@ function evaluateSignature(verification, policy, subject) {
         id: "signature.verified",
         engine: "signature",
         subject,
-        status: statusFor(policy.failurePolicy.unverified_email ?? "fail"),
+        status: statusFor2(policy.failurePolicy.unverified_email ?? "fail"),
         code: "SIGNING_EMAIL_UNVERIFIED",
         failureKey: "unverified_email",
         message: `The signing key is not associated with a GitHub-verified email (reason: ${result.githubReason ?? "unknown"}).`
@@ -16691,7 +17009,7 @@ function evaluateSignature(verification, policy, subject) {
         id: "signature.verified",
         engine: "signature",
         subject,
-        status: statusFor(policy.failurePolicy.invalid_signature ?? "fail"),
+        status: statusFor2(policy.failurePolicy.invalid_signature ?? "fail"),
         code: "UNKNOWN_SIGNING_KEY",
         failureKey: "invalid_signature",
         message: "The signing key is not registered on the signer's GitHub account."
@@ -16702,7 +17020,7 @@ function evaluateSignature(verification, policy, subject) {
         id: "signature.verified",
         engine: "signature",
         subject,
-        status: statusFor(policy.failurePolicy.invalid_signature ?? "fail"),
+        status: statusFor2(policy.failurePolicy.invalid_signature ?? "fail"),
         code: "EXPIRED_SIGNING_KEY",
         failureKey: "invalid_signature",
         message: "The signing key has expired."
@@ -16714,7 +17032,7 @@ function evaluateSignature(verification, policy, subject) {
         id: "signature.verified",
         engine: "signature",
         subject,
-        status: statusFor(policy.failurePolicy.invalid_signature ?? "fail"),
+        status: statusFor2(policy.failurePolicy.invalid_signature ?? "fail"),
         code: "INVALID_SIGNATURE",
         failureKey: "invalid_signature",
         message: `GitHub reported the signature as invalid (reason: ${result.githubReason ?? "unknown"}).`
@@ -16736,7 +17054,7 @@ function evaluateSignature(verification, policy, subject) {
       id: "signature.type_accepted",
       engine: "signature",
       subject,
-      status: statusFor(policy.failurePolicy.invalid_signature ?? "fail"),
+      status: statusFor2(policy.failurePolicy.invalid_signature ?? "fail"),
       code: "SIGNATURE_TYPE_NOT_ACCEPTED",
       failureKey: "invalid_signature",
       message: `Signature type ${result.type} is not in signatures.accepted_types (${policy.signatures.acceptedTypes.join(", ")}).`
@@ -16754,31 +17072,8 @@ function evaluateSignature(verification, policy, subject) {
   return { result, checks };
 }
 
-// src/lib/email.ts
-var LOCAL = /^[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+)*$/;
-function parseEmail(input) {
-  if (typeof input !== "string") throw new Error("email must be a string");
-  if (input.length === 0 || input.length > 254) throw new Error("email length is invalid");
-  if (/[\s\u0000-\u001f\u007f]/.test(input)) throw new Error("email contains whitespace or control characters");
-  if (input.includes(",")) throw new Error("email contains a comma");
-  const at = input.lastIndexOf("@");
-  if (at <= 0 || at === input.length - 1) throw new Error("email must contain a local part and a domain");
-  const local = input.slice(0, at);
-  const rawDomain = input.slice(at + 1);
-  if (local.includes("@")) throw new Error("email contains more than one @");
-  if (local.length > 64) throw new Error("email local part is too long");
-  if (!LOCAL.test(local)) throw new Error("email local part is not valid");
-  const domain = parseDomain(rawDomain).ascii;
-  return { address: `${local}@${domain}`, local, domain, rawDomain: rawDomain.toLowerCase() };
-}
-function redactEmail(input) {
-  const at = input.lastIndexOf("@");
-  if (at <= 0) return "***";
-  return `***@${input.slice(at + 1)}`;
-}
-
 // src/identity/evaluate.ts
-function statusFor2(action) {
+function statusFor3(action) {
   if (action === "fail") return "failed";
   if (action === "warn") return "warned";
   return "skipped";
@@ -16810,7 +17105,7 @@ function evaluateIdentity(input) {
       id: `${prefix}.email`,
       engine: "identity",
       subject,
-      status: bot ? "skipped" : statusFor2(policy.failurePolicy.unverified_email ?? "fail"),
+      status: bot ? "skipped" : statusFor3(policy.failurePolicy.unverified_email ?? "fail"),
       code: bot ? "IDENTITY_BOT_EMAIL_SKIPPED" : "IDENTITY_EMAIL_MISSING",
       failureKey: bot ? void 0 : "unverified_email",
       message: bot ? `Bot identities do not require a syntactically valid email address (${bot.login} is a configured exception).` : `The ${role} identity has no email address.`
@@ -16832,7 +17127,7 @@ function evaluateIdentity(input) {
         id: `${prefix}.email`,
         engine: "identity",
         subject,
-        status: bot ? "skipped" : statusFor2(policy.failurePolicy.unverified_email ?? "fail"),
+        status: bot ? "skipped" : statusFor3(policy.failurePolicy.unverified_email ?? "fail"),
         code: bot ? "IDENTITY_BOT_EMAIL_SKIPPED" : "IDENTITY_EMAIL_INVALID",
         failureKey: bot ? void 0 : "unverified_email",
         message: bot ? `Bot identities do not require a syntactically valid email address (${bot.login} is a configured exception).` : `The ${role} email address is not valid: ${error.message}.`
@@ -16846,7 +17141,7 @@ function evaluateIdentity(input) {
       id: `${prefix}.github_identity`,
       engine: "identity",
       subject,
-      status: githubAccountLinked ? "passed" : statusFor2(policy.failurePolicy.unverified_email ?? "fail"),
+      status: githubAccountLinked ? "passed" : statusFor3(policy.failurePolicy.unverified_email ?? "fail"),
       code: githubAccountLinked ? "GITHUB_IDENTITY_LINKED" : "GITHUB_IDENTITY_UNLINKED",
       failureKey: githubAccountLinked ? void 0 : "unverified_email",
       message: githubAccountLinked ? `GitHub linked the ${role} email to account ${login}.` : `GitHub did not link the ${role} email to a GitHub account. GitHub only links addresses it has verified (or a GitHub noreply address).`
@@ -16866,7 +17161,7 @@ function evaluateIdentity(input) {
       id: `${prefix}.github_account`,
       engine: "identity",
       subject,
-      status: statusFor2(policy.failurePolicy.unverified_email ?? "fail"),
+      status: statusFor3(policy.failurePolicy.unverified_email ?? "fail"),
       code: "GITHUB_ACCOUNT_MISSING",
       failureKey: "unverified_email",
       message: `The ${role} identity does not resolve to a GitHub account.`
@@ -16951,7 +17246,7 @@ function evaluateIdentity(input) {
         id: `${prefix}.allowed`,
         engine: "identity",
         subject,
-        status: statusFor2(parsedDomain && policy.identity.allowedDomains.length > 0 ? policy.failurePolicy.unapproved_domain ?? "fail" : policy.failurePolicy.unverified_email ?? "fail"),
+        status: statusFor3(parsedDomain && policy.identity.allowedDomains.length > 0 ? policy.failurePolicy.unapproved_domain ?? "fail" : policy.failurePolicy.unverified_email ?? "fail"),
         code: "IDENTITY_NOT_APPROVED",
         failureKey: parsedDomain && policy.identity.allowedDomains.length > 0 ? "unapproved_domain" : "unverified_email",
         message: `The ${role} identity is not permitted by any configured allowlist.`
@@ -16963,7 +17258,7 @@ function evaluateIdentity(input) {
       id: `${prefix}.allowed`,
       engine: "identity",
       subject,
-      status: statusFor2(policy.failurePolicy.unverified_email ?? "fail"),
+      status: statusFor3(policy.failurePolicy.unverified_email ?? "fail"),
       code: "IDENTITY_NOT_APPROVED",
       failureKey: "unverified_email",
       message: `The ${role} identity cannot be approved because its email address is missing or invalid.`
@@ -17169,6 +17464,14 @@ async function evaluateCommit(options) {
     }
   } else {
     checks.push(delegatedCheck("membership", subject));
+  }
+  const authorization = policy.developerAuthorization;
+  const authorizationEngine = authorization.model === "github_team" ? "membership" : "identity";
+  if (authorization.required && executed.has("identity") && executed.has(authorizationEngine)) {
+    for (const role of ["author", "committer", "signer"]) {
+      const evaluation = identities[role];
+      if (evaluation) checks.push(await evaluateDeveloperAuthorization(evaluation, policy, subject, options.teamAuthorizer ?? null));
+    }
   }
   const report = {
     sha: detail.sha,
@@ -17785,9 +18088,17 @@ async function runAction(deps = {}) {
     });
     context = buildContext(env, repository, eventName, discovery);
     warnings.push(...discovery.notes);
+    const { details, errors: fetchErrors } = await fetchCommitDetails(
+      client,
+      repository.owner,
+      repository.name,
+      discovery.shas,
+      policy.limits.concurrency
+    );
     let membershipClient = null;
     let membershipUnavailableReason;
-    const membershipNeeded = policy.githubMembership.required && selection.executed.includes("membership");
+    const teamAuthorization = policy.developerAuthorization.required && policy.developerAuthorization.model === "github_team";
+    const membershipNeeded = (policy.githubMembership.required || teamAuthorization) && selection.executed.includes("membership");
     const credentials = appCredentialState(inputs);
     if (membershipNeeded && !credentials.complete) {
       membershipUnavailableReason = `GitHub App credentials are missing (${credentials.missing.join(", ")}). Membership cannot be verified.`;
@@ -17799,7 +18110,7 @@ async function runAction(deps = {}) {
           {
             apiBaseUrl: env.GITHUB_API_URL,
             timeoutMs: limits.apiTimeoutMs,
-            maxRequests: Math.min(50, limits.maxApiRequests),
+            maxRequests: appRequestBudget(policy, details.values(), limits.maxApiRequests, inputs.retries ?? policy.limits.retries),
             retries: inputs.retries ?? policy.limits.retries,
             logger,
             redactor,
@@ -17819,18 +18130,18 @@ async function runAction(deps = {}) {
       logger,
       unavailableReason: membershipUnavailableReason
     });
+    const teamAuthorizer = teamAuthorization && policy.developerAuthorization.githubTeam.organization && policy.developerAuthorization.githubTeam.team ? new TeamAuthorizer({
+      client: membershipClient,
+      organization: policy.developerAuthorization.githubTeam.organization,
+      team: policy.developerAuthorization.githubTeam.team,
+      logger,
+      unavailableReason: membershipUnavailableReason
+    }) : null;
     const domainVerifier = new DomainVerifier({
       resolver: deps.dnsResolver ?? createDnsResolver(limits.dnsTimeoutMs),
       policy,
       logger
     });
-    const { details, errors: fetchErrors } = await fetchCommitDetails(
-      client,
-      repository.owner,
-      repository.name,
-      discovery.shas,
-      policy.limits.concurrency
-    );
     const evaluated = [];
     const excluded = [...discovery.excluded];
     for (const sha of discovery.shas) {
@@ -17853,7 +18164,8 @@ async function runAction(deps = {}) {
           selection,
           domainVerifier,
           membership,
-          membershipUnavailableReason
+          membershipUnavailableReason,
+          teamAuthorizer
         })
       );
     }
@@ -17978,6 +18290,17 @@ async function runAction(deps = {}) {
     }
     return { exitCode: 1, report: null };
   }
+}
+function appRequestBudget(policy, details, maxApiRequests, retries) {
+  const logins = /* @__PURE__ */ new Set();
+  for (const detail of details) {
+    if (policy.identity.verifyAuthor && detail.author?.login) logins.add(detail.author.login.toLowerCase());
+    if ((policy.identity.verifyCommitter || policy.identity.verifySigner) && detail.committer?.login) logins.add(detail.committer.login.toLowerCase());
+  }
+  const team = policy.developerAuthorization.required && policy.developerAuthorization.model === "github_team" ? 1 : 0;
+  const perLogin = (policy.githubMembership.required ? 1 + policy.githubMembership.teams.length : 0) + team;
+  const planned = logins.size * perLogin + team;
+  return Math.min(maxApiRequests, Math.max(50, planned * (1 + Math.max(0, retries))));
 }
 function exitCodeFor(result, enforcement) {
   if (result === "error") return 1;

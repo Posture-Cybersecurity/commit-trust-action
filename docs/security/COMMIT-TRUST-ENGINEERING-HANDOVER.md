@@ -8,9 +8,9 @@ Commit Trust is a GitHub Action and CLI that evaluates commit trust using a poli
 
 - Action entry: `src/action/run.ts` (`runAction`), runtime `dist/index.js` via `src/index.ts`.
 - CLI entry: `src/cli/index.ts` (or `src/cli.ts`), runtime `dist/cli.js`.
-- GitHub client + App auth: `src/github/client.ts`, `src/github/app.ts`, `src/github/membership.ts`.
+- GitHub client + App auth: `src/github/client.ts`, `src/github/app.ts`, `src/github/membership.ts`, `src/github/team.ts` (Model C team authorisation).
 - Commit discovery: `src/github/commits.ts` (PR commits API, compare, event payload, SHA validation).
-- Verification: `src/verify/evaluate.ts`, `src/policy/engine.ts`, `src/signature/evaluate.ts`, `src/identity/evaluate.ts`.
+- Verification: `src/verify/evaluate.ts`, `src/policy/engine.ts`, `src/signature/evaluate.ts`, `src/identity/evaluate.ts`, `src/identity/authorization.ts` (developer authorisation; design: `docs/security/DEVELOPER-AUTHORIZATION-DESIGN.md`).
 - Policy: `src/config/load.ts`, `src/config/policy.ts`, `src/config/types.ts`.
 - Domain/DNS: `src/domain/challenge.ts`, `src/domain/dns.ts`, `src/domain/verify.ts`, `src/lib/domain.ts`.
 - Reporting: `src/report/report.ts`; redaction: `src/redact.ts`; logging: `src/logger.ts`; errors: `src/errors.ts`.

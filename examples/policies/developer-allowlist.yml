@@ -1,0 +1,25 @@
+# Model B — explicit developer allowlist.
+# Every author, committer and signer must be a listed developer IN ADDITION to
+# passing signature, identity-domain and any other configured checks.
+version: 1
+policy:
+  enforcement: enforce
+signatures:
+  required: true
+identity:
+  require_verified_github_identity: true
+  allowed_domains:
+    - acme.example
+developer_authorization:
+  required: true
+  model: allowlist
+  allowlist:
+    github_users:
+      - alice-acme
+      - bob-acme
+    emails:
+      - carol@acme.example
+exceptions:
+  allowed_bots:
+    - login: dependabot[bot]
+      reason: Dependency updates; bots are exempt from human developer authorisation

@@ -14468,6 +14468,7 @@ var commit_trust_schema_default = {
     identity: { $ref: "#/definitions/identity" },
     domain_verification: { $ref: "#/definitions/domainVerification" },
     github_membership: { $ref: "#/definitions/githubMembership" },
+    developer_authorization: { $ref: "#/definitions/developerAuthorization" },
     exceptions: { $ref: "#/definitions/exceptions" },
     pull_requests: { $ref: "#/definitions/pullRequests" },
     failure_policy: { $ref: "#/definitions/failurePolicy" },
@@ -14634,6 +14635,60 @@ var commit_trust_schema_default = {
         }
       }
     },
+    developerAuthorization: {
+      type: "object",
+      additionalProperties: false,
+      description: "Independent developer-authorisation control. When required, every evaluated author, committer and signer must be an authorised developer IN ADDITION to every other configured check. Domain, email or user identity allowlists and email exceptions never satisfy it. Configured bot exceptions (GitHub type Bot only) are skipped.",
+      properties: {
+        required: {
+          type: "boolean",
+          default: false,
+          description: "Enforce developer authorisation. When false the block is not evaluated and v0.1.0 behaviour is unchanged."
+        },
+        model: {
+          enum: ["allowlist", "github_team"],
+          description: "allowlist (Model B): explicit GitHub users and verified emails in this policy. github_team (Model C): active membership of one GitHub Team, read through the customer-owned GitHub App."
+        },
+        allowlist: {
+          type: "object",
+          additionalProperties: false,
+          description: "Model B. An identity is authorised when its GitHub-linked login is in github_users, or its GitHub-linked email is in emails. An identity GitHub did not link to an account is never authorised.",
+          properties: {
+            github_users: {
+              type: "array",
+              items: { $ref: "#/definitions/githubLogin" },
+              uniqueItems: true,
+              default: [],
+              description: "GitHub logins, matched case-insensitively against the account GitHub linked to the commit."
+            },
+            emails: {
+              type: "array",
+              items: { $ref: "#/definitions/email" },
+              uniqueItems: true,
+              default: [],
+              description: "Exact email addresses, matched case-insensitively. Only counts when GitHub linked the address to an account, which it does only for verified addresses."
+            }
+          }
+        },
+        github_team: {
+          type: "object",
+          additionalProperties: false,
+          description: "Model C. Requires the GitHub App permission Organization > Members: read.",
+          properties: {
+            organization: {
+              type: "string",
+              pattern: "^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$",
+              description: "Organisation that owns the team. Must match github_membership.organization when that is set."
+            },
+            team: {
+              type: "string",
+              pattern: "^[a-z0-9][a-z0-9-]{0,99}$",
+              description: "Team slug (as in the team URL), e.g. commit-trusted-developers. Members of child teams count, as GitHub reports them as team members."
+            }
+          }
+        }
+      }
+    },
     exceptions: {
       type: "object",
       additionalProperties: false,
@@ -14679,7 +14734,9 @@ var commit_trust_schema_default = {
         unverified_domain: { $ref: "#/definitions/failureAction" },
         non_member: { $ref: "#/definitions/failureAction" },
         membership_unavailable: { $ref: "#/definitions/failureAction" },
-        verification_unavailable: { $ref: "#/definitions/failureAction" }
+        verification_unavailable: { $ref: "#/definitions/failureAction" },
+        unauthorized_developer: { $ref: "#/definitions/failureAction" },
+        developer_authorization_unavailable: { $ref: "#/definitions/failureAction" }
       }
     },
     limits: {
@@ -14759,6 +14816,24 @@ var commit_trust_schema_default = {
   }
 };
 
+// src/lib/email.ts
+var LOCAL = /^[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+)*$/;
+function parseEmail(input) {
+  if (typeof input !== "string") throw new Error("email must be a string");
+  if (input.length === 0 || input.length > 254) throw new Error("email length is invalid");
+  if (/[\s\u0000-\u001f\u007f]/.test(input)) throw new Error("email contains whitespace or control characters");
+  if (input.includes(",")) throw new Error("email contains a comma");
+  const at = input.lastIndexOf("@");
+  if (at <= 0 || at === input.length - 1) throw new Error("email must contain a local part and a domain");
+  const local = input.slice(0, at);
+  const rawDomain = input.slice(at + 1);
+  if (local.includes("@")) throw new Error("email contains more than one @");
+  if (local.length > 64) throw new Error("email local part is too long");
+  if (!LOCAL.test(local)) throw new Error("email local part is not valid");
+  const domain = parseDomain(rawDomain).ascii;
+  return { address: `${local}@${domain}`, local, domain, rawDomain: rawDomain.toLowerCase() };
+}
+
 // src/config/policy.ts
 var ajv = new import_ajv.default({ allErrors: true, strict: false, allowUnionTypes: true });
 var validateFn = ajv.compile(commit_trust_schema_default);
@@ -14787,7 +14862,9 @@ var FAILURE_DEFAULTS = {
   unverified_domain: "fail",
   non_member: "fail",
   membership_unavailable: "fail",
-  verification_unavailable: "fail"
+  verification_unavailable: "fail",
+  unauthorized_developer: "fail",
+  developer_authorization_unavailable: "fail"
 };
 function formatSchemaErrors(errors) {
   if (!errors) return [];
@@ -14817,6 +14894,9 @@ function normalizePolicy(raw) {
   const domain = obj(root.domain_verification) ?? {};
   const challenge = obj(domain.challenge) ?? {};
   const membership = obj(root.github_membership) ?? {};
+  const authorization = obj(root.developer_authorization) ?? {};
+  const authorizationAllowlist = obj(authorization.allowlist) ?? {};
+  const authorizationTeam = obj(authorization.github_team) ?? {};
   const exceptions = obj(root.exceptions) ?? {};
   const pullRequests = obj(root.pull_requests) ?? {};
   const failurePolicyRaw = obj(root.failure_policy) ?? {};
@@ -14909,6 +14989,18 @@ function normalizePolicy(raw) {
       teams: unique(strArray(membership.teams)),
       requireActiveState: bool(membership.require_active_state, true)
     },
+    developerAuthorization: {
+      required: bool(authorization.required, false),
+      model: authorization.model === "allowlist" || authorization.model === "github_team" ? authorization.model : null,
+      allowlist: {
+        githubUsers: unique(strArray(authorizationAllowlist.github_users).map((login) => login.toLowerCase())),
+        emails: unique(strArray(authorizationAllowlist.emails).map(canonicalAllowlistEmail))
+      },
+      githubTeam: {
+        organization: typeof authorizationTeam.organization === "string" ? authorizationTeam.organization : null,
+        team: typeof authorizationTeam.team === "string" ? authorizationTeam.team : null
+      }
+    },
     exceptions: {
       allowedBots,
       allowedEmails: allowedEmailExceptions
@@ -14935,6 +15027,15 @@ function normalizePolicy(raw) {
 }
 function unique(values) {
   return [...new Set(values)];
+}
+function canonicalAllowlistEmail(value) {
+  try {
+    return parseEmail(value.trim()).address.toLowerCase();
+  } catch (error) {
+    throw new CommitTrustError("CONFIG_INVALID", `developer_authorization.allowlist.emails entry "${value}" is not a valid email address: ${error.message}`, {
+      cause: error
+    });
+  }
 }
 function assertSemantics(policy) {
   const problems = [];
@@ -14997,6 +15098,31 @@ function assertSemantics(policy) {
   }
   if (policy.githubMembership.required && ignored("non_member")) {
     problems.push('non_member cannot be "ignore" when github_membership.required is true');
+  }
+  const auth = policy.developerAuthorization;
+  if (auth.required) {
+    if (!auth.model) {
+      problems.push('developer_authorization.model must be "allowlist" or "github_team" when developer_authorization.required is true');
+    }
+    if (auth.model === "allowlist" && auth.allowlist.githubUsers.length === 0 && auth.allowlist.emails.length === 0) {
+      problems.push("developer_authorization.allowlist must list at least one github_users or emails entry; an empty allowlist would authorise nobody");
+    }
+    if (auth.model === "github_team") {
+      if (!auth.githubTeam.organization) problems.push("developer_authorization.github_team.organization is required for the github_team model");
+      if (!auth.githubTeam.team) problems.push("developer_authorization.github_team.team is required for the github_team model");
+      const membershipOrg = policy.githubMembership.organization;
+      if (membershipOrg && auth.githubTeam.organization && membershipOrg.toLowerCase() !== auth.githubTeam.organization.toLowerCase()) {
+        problems.push(
+          `developer_authorization.github_team.organization (${auth.githubTeam.organization}) must match github_membership.organization (${membershipOrg})`
+        );
+      }
+    }
+    if (!policy.identity.verifyAuthor && !policy.identity.verifyCommitter && !policy.identity.verifySigner) {
+      problems.push("developer_authorization.required is true but no identity role is evaluated; authorisation would not be asserted");
+    }
+    if (ignored("unauthorized_developer") || ignored("developer_authorization_unavailable")) {
+      problems.push('developer authorisation failure actions cannot be "ignore" when developer_authorization.required is true');
+    }
   }
   if (problems.length > 0) {
     throw new CommitTrustError("CONFIG_INVALID", `Policy is not secure or complete: ${problems.join("; ")}`, {
@@ -15490,6 +15616,7 @@ function policyValidate(args, stdout) {
     membershipRequired: policy.githubMembership.required,
     organization: policy.githubMembership.organization,
     teams: policy.githubMembership.teams,
+    developerAuthorization: policy.developerAuthorization.required ? policy.developerAuthorization.model === "github_team" ? `github_team (${policy.developerAuthorization.githubTeam.organization}/${policy.developerAuthorization.githubTeam.team})` : `allowlist (${policy.developerAuthorization.allowlist.githubUsers.length} users, ${policy.developerAuthorization.allowlist.emails.length} emails)` : "not required",
     allowedBots: policy.exceptions.allowedBots.map((bot) => bot.login),
     limits: policy.limits
   };
@@ -15508,6 +15635,7 @@ function policyValidate(args, stdout) {
         `Domains:     ${summary.allowedDomains.join(", ") || "(none)"}`,
         `DNS proof:   ${summary.domainVerificationRequired ? `required (${summary.challenges.join(", ") || "no challenges"})` : "not required"}`,
         `Membership:  ${summary.membershipRequired ? `required (${summary.organization})` : "not required"}`,
+        `Developers:  ${summary.developerAuthorization}`,
         `Bots:        ${summary.allowedBots.join(", ") || "(none)"}`,
         "",
         "The file matches schema version 1 and passed the security invariants.",
