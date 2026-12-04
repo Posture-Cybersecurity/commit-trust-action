@@ -15338,7 +15338,7 @@ var import_ajv = __toESM(require_ajv());
 // schema/commit-trust.schema.json
 var commit_trust_schema_default = {
   $schema: "http://json-schema.org/draft-07/schema#",
-  $id: "https://raw.githubusercontent.com/POSTURE-Technology/commit-trust-action/v0.1.0/schema/commit-trust.schema.json",
+  $id: "https://raw.githubusercontent.com/Posture-Cybersecurity/commit-trust-action/v0.1.0/schema/commit-trust.schema.json",
   title: "Commit Trust policy",
   description: "Version 1 policy for the Commit Trust GitHub Action. Every object rejects unknown properties so that a misspelled security control cannot be silently ignored.",
   type: "object",
@@ -17461,7 +17461,7 @@ function toSarif(report) {
         tool: {
           driver: {
             name: "Commit Trust",
-            informationUri: "https://github.com/POSTURE-Technology/commit-trust-action",
+            informationUri: "https://github.com/Posture-Cybersecurity/commit-trust-action",
             version: ACTION_VERSION,
             rules: [...ruleIds].map((id) => ({ id, name: id }))
           }

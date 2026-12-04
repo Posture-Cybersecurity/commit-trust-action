@@ -123,6 +123,16 @@ describe('run report', () => {
     assert.equal(toSarif(report).version, '2.1.0');
   });
 
+  it('links SARIF and the policy schema to the published repository, not an unregistered namespace', async () => {
+    const report = await sampleReport();
+    const sarif = toSarif(report) as { runs: Array<{ tool: { driver: { informationUri: string } } }> };
+    const schema = JSON.parse(readFileSync(path.resolve('schema/commit-trust.schema.json'), 'utf8')) as { $id: string };
+    const repo = 'github.com/Posture-Cybersecurity/commit-trust-action';
+    assert.equal(sarif.runs[0]?.tool.driver.informationUri, `https://${repo}`);
+    assert.ok(schema.$id.startsWith(`https://raw.githubusercontent.com/Posture-Cybersecurity/commit-trust-action/`));
+    assert.equal(/POSTURE-Technology/i.test(readFileSync(path.resolve('README.md'), 'utf8')), false);
+  });
+
   it('rejects report paths that escape the workspace', () => {
     assert.throws(() => resolveReportDirectory('../evil'), CommitTrustError);
     assert.throws(() => resolveReportDirectory('C:/evil'), CommitTrustError);

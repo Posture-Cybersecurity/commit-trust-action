@@ -268,7 +268,7 @@ export function toSarif(report: RunReport): Record<string, unknown> {
         tool: {
           driver: {
             name: 'Commit Trust',
-            informationUri: 'https://github.com/POSTURE-Technology/commit-trust-action',
+            informationUri: 'https://github.com/Posture-Cybersecurity/commit-trust-action',
             version: ACTION_VERSION,
             rules: [...ruleIds].map((id) => ({ id, name: id })),
           },
