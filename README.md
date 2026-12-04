@@ -29,7 +29,7 @@ jobs:
       - uses: actions/checkout@<full-commit-sha>
         with:
           fetch-depth: 0
-      - uses: POSTURE-Technology/commit-trust-action@<full-commit-sha>
+      - uses: Posture-Cybersecurity/commit-trust-action@<full-commit-sha>
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 ```
