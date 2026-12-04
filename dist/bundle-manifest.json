@@ -1,15 +1,15 @@
 {
   "format": 1,
   "nodeRuntime": "node24",
-  "sourceHash": "6a58a299abc867b7f29b0f10faad9da420b226e96d9f6881fd8daa887ce7f40e",
+  "sourceHash": "bd32068224c38f7f51f990590d0eab70f77ad67f5985c204e7094febbd579091",
   "files": {
     "cli.js": {
-      "sha256": "29320581f8a6c1b92d64f6fe0b3ef8faf985fefb43477e7d57cb0bd6bfb21284",
-      "size": 575853
+      "sha256": "0347912a9567bbe4315ba44258f20fb54521d4b9e8860875ec0367164d5c9178",
+      "size": 583402
     },
     "index.js": {
-      "sha256": "c3b15a0eb79ea9c58f13ae91d7aa581a04cbc2e4ea3bbe2e740927e7939cb31b",
-      "size": 680448
+      "sha256": "d7b645623314ff2f76ca6ce2ca3cbf15c480af01a974dab1e44d7cc1fd2e5452",
+      "size": 695879
     }
   }
 }

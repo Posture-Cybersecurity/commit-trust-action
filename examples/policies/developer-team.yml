@@ -1,0 +1,22 @@
+# Model C — GitHub Team-based developer authorisation (recommended).
+# Add or remove developers in the GitHub Team; this file does not change.
+# Requires the customer GitHub App with Organization permission "Members: read".
+version: 1
+policy:
+  enforcement: enforce
+signatures:
+  required: true
+  accepted_types: [ssh, gpg]
+identity:
+  require_verified_github_identity: true
+  allowed_domains:
+    - acme.example
+github_membership:
+  required: true
+  organization: acme
+developer_authorization:
+  required: true
+  model: github_team
+  github_team:
+    organization: acme
+    team: commit-trusted-developers

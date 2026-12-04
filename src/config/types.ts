@@ -2,6 +2,7 @@ import type { EngineId } from '../types.js';
 
 export type EnforcementMode = 'audit' | 'enforce';
 export type FailureAction = 'fail' | 'warn' | 'ignore';
+export type DeveloperAuthorizationModel = 'allowlist' | 'github_team';
 
 export interface PolicyMetadata {
   /** Path inside the repository. */
@@ -64,6 +65,24 @@ export interface CommitTrustPolicy {
     organization: string | null;
     teams: string[];
     requireActiveState: boolean;
+  };
+  /**
+   * Independent, mandatory developer-authorisation control. When required, it
+   * is evaluated in addition to (never instead of) identity allowlists.
+   */
+  developerAuthorization: {
+    required: boolean;
+    model: DeveloperAuthorizationModel | null;
+    allowlist: {
+      /** Lowercased GitHub logins. */
+      githubUsers: string[];
+      /** Canonical lowercased email addresses. */
+      emails: string[];
+    };
+    githubTeam: {
+      organization: string | null;
+      team: string | null;
+    };
   };
   exceptions: {
     allowedBots: NormalizedBotException[];
