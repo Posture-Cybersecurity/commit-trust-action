@@ -22,6 +22,9 @@
 
 ### Changed
 
+- **Security (behaviour change):** merge commits in a pull request are now evaluated. `pull_requests.include_merge_commits` defaults to `true`, and `false` is rejected while any check is enforced. Previously an unsigned merge commit by anyone could carry unverified changes into a pull request that otherwise passed (present since v0.1.0). Merges made with GitHub's **Update branch** button (committer `web-flow`) now fail identity and developer-authorisation checks; update branches locally instead.
+- **Security:** `developer_authorization.required: true` now also requires `signatures.required: true` and `identity.verify_committer` or `identity.verify_signer`, because the account GitHub links to an unsigned commit, or to an author email, can be chosen by whoever makes the commit.
+
 - The GitHub App request budget is now sized for the run: every planned membership and team lookup for the distinct accounts in the run, with retry headroom. It never drops below the previous fixed 50 and never exceeds `limits.max_api_requests`. Runs that previously failed closed with "request limit reached" because many different people committed can now complete. Runs over `max_api_requests` still fail closed. Commit details are now fetched before the App token is requested.
 
 ### Compatibility

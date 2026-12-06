@@ -44,6 +44,8 @@ Conclusion: **Model C requires no permission beyond the existing Members: read.*
 10. **Engine coupling.** Model B requires the `identity` engine. Model C also requires `membership`. Delegating either makes the run `partial`, which is a failure in enforce mode.
 11. **No list-based batching.** Listing the team (or the organisation) would cut team lookups to `ceil(members / 100)` requests. GitHub does not document that the list excludes pending members, so a list could authorise an account whose invitation is pending. The per-account endpoint is the only one that states `active` or `pending`. Commit Trust keeps one authoritative lookup per distinct account, deduplicated across roles and commits. It does not infer organisation membership from team membership either.
 12. **App request budget sized for the run** (`appRequestBudget` in `src/action/run.ts`). v0.1.0 capped the App client at a fixed `min(50, max_api_requests)`. With Model C and organisation membership, each distinct account costs two lookups, so a pull request with 25 different developers failed closed. The budget is now the planned lookups (distinct accounts × lookups per account + 1 team resolution) multiplied by `1 + retries`, never below 50 and never above `max_api_requests`. Raising a ceiling does not weaken fail-closed: every answer still needs an explicit `active`, and exceeding the budget is still `unavailable`. Commit details are now fetched before the App token is requested, so that the distinct accounts are known.
+13. **Signatures and a committer-bound role are mandatory** (security review finding M-1). GitHub links a commit to an account from the email alone, and only a verified signature binds the committer email to the person who made the commit. The validator rejects `developer_authorization.required: true` with `signatures.required: false`, or with neither `verify_committer` nor `verify_signer`.
+14. **Merge commits are always evaluated while a check is enforced** (security review finding H-1, present since v0.1.0). Merge commits were skipped by default, so an unsigned merge commit by anyone could carry arbitrary changes into a pull request that otherwise passed. `include_merge_commits` now defaults to true, and false is rejected while any engine is required. No exception is made for GitHub-created merges: a merge resolved in the web conflict editor is also committed by `web-flow`, so exempting `web-flow` would reopen the bypass for anyone with write access to the branch.
 
 ## 4. Threats and mitigations
 
@@ -60,10 +62,12 @@ Conclusion: **Model C requires no permission beyond the existing Members: read.*
 | Pending team invitee authorised by a list response | No list endpoint is used; only per-account `state: active` passes | `does not treat a pending team invitation as membership` (unit) |
 | Too many accounts exhausts the budget | Budget sized for the run; overflow is `unavailable`, never a pass | `fails closed when the distinct accounts exceed limits.max_api_requests` |
 | Removed developer keeps passing | No cross-run cache | `a developer removed from the team fails on the next run of the same pull request` |
+| Impersonating an authorised developer with their email (unsigned commit, or author-only policy) | Validator requires `signatures.required` and a committer or signer role | `rejects configurations where an authorised developer can be impersonated (review finding M-1)` |
+| Unverified changes in a skipped merge commit | Merge commits evaluated; opting out rejected while a check is enforced | `an unsigned merge commit by a non-member fails the pull request instead of being skipped` |
 
 ## 5. Evidence
 
-The new suites are `tests/unit/developer-authorization.test.ts` (29 tests) and `tests/security/developer-authorization.test.ts` (18 tests).
+The new suites are `tests/unit/developer-authorization.test.ts` (31 tests) and `tests/security/developer-authorization.test.ts` (21 tests). Restoring the old merge-commit exclusion makes the three merge-commit tests fail.
 
 Request counts measured end to end, with Model C and organisation membership both required:
 

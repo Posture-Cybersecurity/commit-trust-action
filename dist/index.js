@@ -15709,8 +15709,8 @@ var commit_trust_schema_default = {
         },
         include_merge_commits: {
           type: "boolean",
-          default: false,
-          description: "Include commits with more than one parent. The GitHub synthetic pull-request merge commit is never evaluated."
+          default: true,
+          description: "Evaluate commits with more than one parent. A merge commit can carry arbitrary changes, so false is rejected while any check is enforced. The GitHub synthetic pull-request merge commit is never evaluated."
         }
       }
     },
@@ -15873,6 +15873,72 @@ function redactEmail(input) {
   const at = input.lastIndexOf("@");
   if (at <= 0) return "***";
   return `***@${input.slice(at + 1)}`;
+}
+
+// src/policy/engine.ts
+function isFailure(check, policy) {
+  if (check.status === "failed") return true;
+  if (check.status !== "unavailable") return false;
+  const action = check.failureKey ? policy.failurePolicy[check.failureKey] : "fail";
+  return (action ?? "fail") === "fail";
+}
+function countChecks(checks) {
+  const counts = { passed: 0, failed: 0, warned: 0, skipped: 0, delegated: 0, unavailable: 0 };
+  for (const check of checks) counts[check.status] += 1;
+  return counts;
+}
+function failedRequiredFor(checks, policy) {
+  return checks.filter((check) => isFailure(check, policy)).length;
+}
+function requiredEngines(policy) {
+  const required = [];
+  if (policy.signatures.required) required.push("signature");
+  if (policy.identity.verifyAuthor || policy.identity.verifyCommitter || policy.identity.verifySigner) {
+    if (policy.identity.requireVerifiedGithubIdentity || policy.identity.requireGithubAccount) required.push("identity");
+  }
+  if (policy.domainVerification.required) required.push("domain");
+  if (policy.githubMembership.required) required.push("membership");
+  if (policy.developerAuthorization.required) {
+    if (!required.includes("identity")) required.push("identity");
+    if (policy.developerAuthorization.model === "github_team" && !required.includes("membership")) required.push("membership");
+  }
+  return required;
+}
+function summarize(input) {
+  const checks = input.commits.flatMap((commit) => commit.checks);
+  const counts = countChecks(checks);
+  const requiredFailures = input.commits.reduce((total, commit) => total + commit.failedRequired, 0);
+  const failedCommits = input.commits.filter((commit) => commit.failedRequired > 0).length;
+  const delegated = input.selection.delegated;
+  const requiredDelegated = delegated.filter((engine) => requiredEngines(input.policy).includes(engine));
+  let result;
+  if (input.runError) {
+    result = "error";
+  } else if (requiredFailures > 0) {
+    result = "failed";
+  } else if (requiredDelegated.length > 0) {
+    result = "partial";
+  } else if (input.commits.length === 0) {
+    result = "error";
+  } else {
+    result = "passed";
+  }
+  return {
+    result,
+    commits: input.commits.length,
+    verifiedCommits: input.commits.filter((commit) => commit.failedRequired === 0).length,
+    failedCommits,
+    checks: counts,
+    requiredFailures,
+    delegatedEngines: requiredDelegated
+  };
+}
+function engineSelection(executed) {
+  const set = new Set(executed);
+  return {
+    executed: ENGINE_IDS.filter((engine) => set.has(engine)),
+    delegated: ENGINE_IDS.filter((engine) => !set.has(engine))
+  };
 }
 
 // src/config/policy.ts
@@ -16048,7 +16114,8 @@ function normalizePolicy(raw) {
     },
     pullRequests: {
       verifyAllCommits: true,
-      includeMergeCommits: bool(pullRequests.include_merge_commits, false)
+      // A merge commit can carry arbitrary changes, so it is evaluated unless the policy opts out (only allowed when nothing is enforced).
+      includeMergeCommits: bool(pullRequests.include_merge_commits, true)
     },
     failurePolicy,
     limits: {
@@ -16164,6 +16231,17 @@ function assertSemantics(policy) {
     if (ignored("unauthorized_developer") || ignored("developer_authorization_unavailable")) {
       problems.push('developer authorisation failure actions cannot be "ignore" when developer_authorization.required is true');
     }
+    if (!policy.signatures.required) {
+      problems.push("developer_authorization.required needs signatures.required: true; without a verified signature the linked account can be impersonated");
+    }
+    if (!policy.identity.verifyCommitter && !policy.identity.verifySigner) {
+      problems.push("developer_authorization.required needs identity.verify_committer or identity.verify_signer; the author alone can be impersonated");
+    }
+  }
+  if (!policy.pullRequests.includeMergeCommits && requiredEngines(policy).length > 0) {
+    problems.push(
+      "pull_requests.include_merge_commits cannot be false while any check is enforced: a skipped merge commit could carry unverified changes"
+    );
   }
   if (problems.length > 0) {
     throw new CommitTrustError("CONFIG_INVALID", `Policy is not secure or complete: ${problems.join("; ")}`, {
@@ -16515,72 +16593,6 @@ async function loadPolicy(ctx, client) {
     warnings: source.warnings
   };
   return { policy, metadata, raw, text };
-}
-
-// src/policy/engine.ts
-function isFailure(check, policy) {
-  if (check.status === "failed") return true;
-  if (check.status !== "unavailable") return false;
-  const action = check.failureKey ? policy.failurePolicy[check.failureKey] : "fail";
-  return (action ?? "fail") === "fail";
-}
-function countChecks(checks) {
-  const counts = { passed: 0, failed: 0, warned: 0, skipped: 0, delegated: 0, unavailable: 0 };
-  for (const check of checks) counts[check.status] += 1;
-  return counts;
-}
-function failedRequiredFor(checks, policy) {
-  return checks.filter((check) => isFailure(check, policy)).length;
-}
-function requiredEngines(policy) {
-  const required = [];
-  if (policy.signatures.required) required.push("signature");
-  if (policy.identity.verifyAuthor || policy.identity.verifyCommitter || policy.identity.verifySigner) {
-    if (policy.identity.requireVerifiedGithubIdentity || policy.identity.requireGithubAccount) required.push("identity");
-  }
-  if (policy.domainVerification.required) required.push("domain");
-  if (policy.githubMembership.required) required.push("membership");
-  if (policy.developerAuthorization.required) {
-    if (!required.includes("identity")) required.push("identity");
-    if (policy.developerAuthorization.model === "github_team" && !required.includes("membership")) required.push("membership");
-  }
-  return required;
-}
-function summarize(input) {
-  const checks = input.commits.flatMap((commit) => commit.checks);
-  const counts = countChecks(checks);
-  const requiredFailures = input.commits.reduce((total, commit) => total + commit.failedRequired, 0);
-  const failedCommits = input.commits.filter((commit) => commit.failedRequired > 0).length;
-  const delegated = input.selection.delegated;
-  const requiredDelegated = delegated.filter((engine) => requiredEngines(input.policy).includes(engine));
-  let result;
-  if (input.runError) {
-    result = "error";
-  } else if (requiredFailures > 0) {
-    result = "failed";
-  } else if (requiredDelegated.length > 0) {
-    result = "partial";
-  } else if (input.commits.length === 0) {
-    result = "error";
-  } else {
-    result = "passed";
-  }
-  return {
-    result,
-    commits: input.commits.length,
-    verifiedCommits: input.commits.filter((commit) => commit.failedRequired === 0).length,
-    failedCommits,
-    checks: counts,
-    requiredFailures,
-    delegatedEngines: requiredDelegated
-  };
-}
-function engineSelection(executed) {
-  const set = new Set(executed);
-  return {
-    executed: ENGINE_IDS.filter((engine) => set.has(engine)),
-    delegated: ENGINE_IDS.filter((engine) => !set.has(engine))
-  };
 }
 
 // src/domain/challenge.ts

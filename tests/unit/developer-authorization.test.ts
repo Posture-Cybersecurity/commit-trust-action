@@ -132,6 +132,29 @@ describe('developer authorisation policy', () => {
     expectConfigError(rawPolicy({ developer_authorization: { required: true, allowed_everyone: true } }), /schema validation/);
   });
 
+  it('rejects configurations where an authorised developer can be impersonated (review finding M-1)', () => {
+    const allowlist = { required: true, model: 'allowlist', allowlist: { github_users: ['alice'] } };
+    expectConfigError(rawPolicy({ signatures: { required: false }, developer_authorization: allowlist }), /needs signatures.required: true/);
+    expectConfigError(
+      rawPolicy({ identity: { verify_author: true, verify_committer: false, verify_signer: false }, developer_authorization: allowlist }),
+      /needs identity.verify_committer or identity.verify_signer/,
+    );
+    assert.equal(makePolicy({ identity: { verify_committer: false }, developer_authorization: allowlist }).identity.verifySigner, true);
+    assert.equal(makePolicy({ identity: { verify_signer: false }, developer_authorization: allowlist }).identity.verifyCommitter, true);
+  });
+
+  it('evaluates merge commits by default and refuses to skip them while a check is enforced (review finding H-1)', () => {
+    assert.equal(normalizePolicy({ version: 1 }).pullRequests.includeMergeCommits, true);
+    expectConfigError(rawPolicy({ pull_requests: { verify_all_commits: true, include_merge_commits: false } }), /include_merge_commits cannot be false/);
+    const nothingEnforced = normalizePolicy({
+      version: 1,
+      signatures: { required: false },
+      identity: { require_verified_github_identity: false, require_github_account: false },
+      pull_requests: { include_merge_commits: false },
+    });
+    assert.equal(nothingEnforced.pullRequests.includeMergeCommits, false);
+  });
+
   it('accepts a case-only organisation difference from github_membership and requires the needed engines', () => {
     const policy = teamPolicy({ github_membership: { required: true, organization: 'ACME' } });
     assert.deepEqual(requiredEngines(policy), ['signature', 'identity', 'membership']);

@@ -14717,8 +14717,8 @@ var commit_trust_schema_default = {
         },
         include_merge_commits: {
           type: "boolean",
-          default: false,
-          description: "Include commits with more than one parent. The GitHub synthetic pull-request merge commit is never evaluated."
+          default: true,
+          description: "Evaluate commits with more than one parent. A merge commit can carry arbitrary changes, so false is rejected while any check is enforced. The GitHub synthetic pull-request merge commit is never evaluated."
         }
       }
     },
@@ -14832,6 +14832,22 @@ function parseEmail(input) {
   if (!LOCAL.test(local)) throw new Error("email local part is not valid");
   const domain = parseDomain(rawDomain).ascii;
   return { address: `${local}@${domain}`, local, domain, rawDomain: rawDomain.toLowerCase() };
+}
+
+// src/policy/engine.ts
+function requiredEngines(policy) {
+  const required = [];
+  if (policy.signatures.required) required.push("signature");
+  if (policy.identity.verifyAuthor || policy.identity.verifyCommitter || policy.identity.verifySigner) {
+    if (policy.identity.requireVerifiedGithubIdentity || policy.identity.requireGithubAccount) required.push("identity");
+  }
+  if (policy.domainVerification.required) required.push("domain");
+  if (policy.githubMembership.required) required.push("membership");
+  if (policy.developerAuthorization.required) {
+    if (!required.includes("identity")) required.push("identity");
+    if (policy.developerAuthorization.model === "github_team" && !required.includes("membership")) required.push("membership");
+  }
+  return required;
 }
 
 // src/config/policy.ts
@@ -15007,7 +15023,8 @@ function normalizePolicy(raw) {
     },
     pullRequests: {
       verifyAllCommits: true,
-      includeMergeCommits: bool(pullRequests.include_merge_commits, false)
+      // A merge commit can carry arbitrary changes, so it is evaluated unless the policy opts out (only allowed when nothing is enforced).
+      includeMergeCommits: bool(pullRequests.include_merge_commits, true)
     },
     failurePolicy,
     limits: {
@@ -15123,6 +15140,17 @@ function assertSemantics(policy) {
     if (ignored("unauthorized_developer") || ignored("developer_authorization_unavailable")) {
       problems.push('developer authorisation failure actions cannot be "ignore" when developer_authorization.required is true');
     }
+    if (!policy.signatures.required) {
+      problems.push("developer_authorization.required needs signatures.required: true; without a verified signature the linked account can be impersonated");
+    }
+    if (!policy.identity.verifyCommitter && !policy.identity.verifySigner) {
+      problems.push("developer_authorization.required needs identity.verify_committer or identity.verify_signer; the author alone can be impersonated");
+    }
+  }
+  if (!policy.pullRequests.includeMergeCommits && requiredEngines(policy).length > 0) {
+    problems.push(
+      "pull_requests.include_merge_commits cannot be false while any check is enforced: a skipped merge commit could carry unverified changes"
+    );
   }
   if (problems.length > 0) {
     throw new CommitTrustError("CONFIG_INVALID", `Policy is not secure or complete: ${problems.join("; ")}`, {

@@ -3,6 +3,7 @@ import schema from '../../schema/commit-trust.schema.json';
 import { CommitTrustError } from '../errors.js';
 import { parseDomain } from '../lib/domain.js';
 import { parseEmail } from '../lib/email.js';
+import { requiredEngines } from '../policy/engine.js';
 import type { CommitTrustPolicy, FailureAction, NormalizedBotException, NormalizedEmailException } from './types.js';
 
 const ajv = new Ajv({ allErrors: true, strict: false, allowUnionTypes: true });
@@ -204,7 +205,8 @@ export function normalizePolicy(raw: unknown): CommitTrustPolicy {
     },
     pullRequests: {
       verifyAllCommits: true,
-      includeMergeCommits: bool(pullRequests.include_merge_commits, false),
+      // A merge commit can carry arbitrary changes, so it is evaluated unless the policy opts out (only allowed when nothing is enforced).
+      includeMergeCommits: bool(pullRequests.include_merge_commits, true),
     },
     failurePolicy,
     limits: {
@@ -363,6 +365,20 @@ function assertSemantics(policy: CommitTrustPolicy): void {
     if (ignored('unauthorized_developer') || ignored('developer_authorization_unavailable')) {
       problems.push('developer authorisation failure actions cannot be "ignore" when developer_authorization.required is true');
     }
+    // Without a GitHub-verified signature, anyone can put an authorised developer's email in a commit and GitHub links it to that account.
+    if (!policy.signatures.required) {
+      problems.push('developer_authorization.required needs signatures.required: true; without a verified signature the linked account can be impersonated');
+    }
+    // Only the committer email is bound by the signature; the author email is never authenticated.
+    if (!policy.identity.verifyCommitter && !policy.identity.verifySigner) {
+      problems.push('developer_authorization.required needs identity.verify_committer or identity.verify_signer; the author alone can be impersonated');
+    }
+  }
+
+  if (!policy.pullRequests.includeMergeCommits && requiredEngines(policy).length > 0) {
+    problems.push(
+      'pull_requests.include_merge_commits cannot be false while any check is enforced: a skipped merge commit could carry unverified changes',
+    );
   }
 
   if (problems.length > 0) {

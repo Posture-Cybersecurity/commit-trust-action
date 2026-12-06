@@ -218,3 +218,64 @@ describe('Developer authorisation: revocation', { concurrency: 1 }, () => {
     assert.ok(authChecks(after).length === 6 && authChecks(after).every((check) => check.code === 'NOT_A_TEAM_MEMBER'));
   });
 });
+
+// Review finding H-1: a merge commit can carry arbitrary changes, so skipping it let unverified code through.
+const unsignedOutsiderMerge = commitDetail({
+  sha: '6'.repeat(40),
+  parents: [{ sha: '1'.repeat(40) }, { sha: 'a'.repeat(40) }],
+  author: { login: 'mallory', id: 66, type: 'User' },
+  committer: { login: 'mallory', id: 66, type: 'User' },
+  commit: {
+    message: 'Merge branch main (with extra changes)',
+    author: { name: 'Mallory', email: 'mallory@evil.example', date: null },
+    committer: { name: 'Mallory', email: 'mallory@evil.example', date: null },
+    verification: { verified: false, reason: 'unsigned', signature: null, payload: null, verified_at: null },
+  },
+});
+
+describe('Merge commits are evaluated', { concurrency: 1 }, () => {
+  it('an unsigned merge commit by a non-member fails the pull request instead of being skipped', async () => {
+    const result = await runHarness({
+      commits: [alice, unsignedOutsiderMerge],
+      policy: teamPolicy,
+      withAppCredentials: true,
+      extraRoutes: teamRoutes({ alice: 'active', mallory: 'absent' }),
+    });
+    assert.equal(result.exitCode, 1);
+    assert.equal(result.reportJson?.summary.result, 'failed');
+    assert.equal(result.reportJson?.summary.commits, 2);
+    const merge = result.reportJson?.commits.find((commit) => commit.sha === unsignedOutsiderMerge.sha);
+    assert.ok(merge, 'the merge commit is evaluated');
+    assert.ok(merge.checks.some((check) => check.id.startsWith('authorization.') && check.status === 'failed'));
+    assert.ok(merge.checks.some((check) => check.id.startsWith('signature') && check.status === 'failed'));
+  });
+
+  it('the signature control alone also rejects an unsigned merge commit (v0.1.0 policies)', async () => {
+    const result = await runHarness({ commits: [alice, unsignedOutsiderMerge], policy: basePolicy });
+    assert.equal(result.exitCode, 1);
+    assert.equal(result.reportJson?.summary.commits, 2);
+  });
+
+  it('a GitHub "Update branch" merge (committer web-flow) is evaluated and fails developer authorisation', async () => {
+    const updateBranch = commitDetail({
+      sha: '7'.repeat(40),
+      parents: [{ sha: '1'.repeat(40) }, { sha: 'b'.repeat(40) }],
+      committer: { login: 'web-flow', id: 19864447, type: 'User' },
+      commit: {
+        message: "Merge branch 'main' into feature",
+        author: { name: 'Alice', email: 'alice@acme.com', date: null },
+        committer: { name: 'GitHub', email: 'noreply@github.com', date: null },
+        verification: commitDetail().commit.verification,
+      },
+    });
+    const result = await runHarness({
+      commits: [alice, updateBranch],
+      policy: teamPolicy,
+      withAppCredentials: true,
+      extraRoutes: teamRoutes({ alice: 'active', 'web-flow': 'absent' }),
+    });
+    assert.equal(result.exitCode, 1);
+    const merge = result.reportJson?.commits.find((commit) => commit.sha === updateBranch.sha);
+    assert.ok(merge?.checks.some((check) => check.id === 'authorization.committer' && check.status === 'failed'));
+  });
+});

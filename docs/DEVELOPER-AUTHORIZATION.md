@@ -36,7 +36,12 @@ Each identity role the policy evaluates must be authorised separately:
 - **committer** (`identity.verify_committer`, default true): the person who created the commit object.
 - **signer** (`identity.verify_signer`, default true): the GitHub account GitHub linked to the **committer** email. GitHub binds signature verification to the committer email, so this is the account whose key signed the commit.
 
-The account used for each role is the one **GitHub linked** to that role's email. GitHub links a commit email only to an account that has verified it, or to the account's noreply address. The name and email typed into `git config` cannot select the account on their own.
+The account used for each role is the one **GitHub linked** to that role's email. GitHub links a commit email only to an account that has verified it, or to the account's noreply address.
+
+**Only the signature makes that link trustworthy.** Anyone can type an authorised developer's email into `git config`, and GitHub will link the commit to that developer's account. A GitHub-verified signature proves that the committer email belongs to the person who signed. Nothing authenticates the author email. Commit Trust therefore rejects a policy with `developer_authorization.required: true` unless:
+
+- `signatures.required` is true, and
+- `identity.verify_committer` or `identity.verify_signer` is true.
 
 All three roles are checked so that no one can launder work through someone else:
 
@@ -50,7 +55,7 @@ If a role is not linked to any GitHub account, the check fails as `DEVELOPER_IDE
 - GitHub reports the linked account as type `Bot`.
 - Its login ends in `[bot]` and is listed in `exceptions.allowed_bots`.
 
-User accounts cannot contain `[` in their login, so a human cannot claim a bot exception. Each role is evaluated on its own. If a bot authors a commit but a human commits it, the human committer must still be authorised. Signature and other checks still apply to bots.
+User accounts cannot contain `[` in their login. Because signatures are required, a human cannot sign as a bot's noreply address, so a human cannot claim a bot exception. Each role is evaluated on its own. If a bot authors a commit but a human commits it, the human committer must still be authorised. Signature and other checks still apply to bots.
 
 ## 3. Model B: explicit developer allowlist
 
@@ -159,10 +164,10 @@ Exact counts with Model C and organisation membership both required, measured by
 | 100 | 104 | 3 | 201 | passes |
 | 100, with a distinct author **and** committer on every commit (200 accounts) | 104 | 3 | 401 needed | fails closed at 300 |
 
-Supported operating limits at the default `max_api_requests: 300`. Retries also count against the budget, so a run close to the limit fails closed if GitHub returns transient errors.
+Supported operating limits at the default `max_api_requests: 300`. These limits assume **no request is retried**. Retries count against the same budget, and the budget includes retry headroom (`1 + retries`) only while that fits under `max_api_requests`. With the default `retries: 2`, Model C with organisation membership keeps full retry headroom up to about **49 distinct accounts**. Above that, a single 429 or 5xx response can exhaust the budget. The run then fails closed; it never passes.
 
-- **Model C with organisation membership:** up to **149 distinct accounts** per run (`2A + 1 ≤ 300`).
-- **Model C alone:** up to **299 distinct accounts** per run (`A + 1 ≤ 300`).
+- **Model C with organisation membership:** up to **149 distinct accounts** per run with no retries (`2A + 1 ≤ 300`).
+- **Model C alone:** up to **299 distinct accounts** per run with no retries (`A + 1 ≤ 300`).
 - **Commits:** at most `limits.max_commits` (default 100). GitHub's pull request commits API returns at most 250, and Commit Trust refuses larger pull requests.
 
 Raise `limits.max_api_requests` (or the `max-api-requests` input) if your pull requests regularly involve more people. App lookups count against the App installation's GitHub rate limit, not the workflow token's.
@@ -212,7 +217,7 @@ Check ids are `authorization.author`, `authorization.committer` and `authorizati
 Failure actions:
 
 - `failure_policy.unauthorized_developer` and `failure_policy.developer_authorization_unavailable` default to `fail`.
-- `warn` is allowed for a staged rollout.
+- `warn` is allowed for a staged rollout. While either key is `warn`, the control does **not** enforce: an unauthorised developer, missing App credentials or a GitHub outage are reported but the run passes. Return both keys to `fail` when the rollout ends.
 - `ignore` is rejected while `developer_authorization.required` is true.
 
 ## 6. Deploying for 100 employees and 40 authorised developers
@@ -305,6 +310,7 @@ Until step 2 is done, anyone with merge rights can merge a pull request that pas
 
 - **Passing checks are not revoked automatically.** A check stays green until a re-run, as described in section 7.
 - **Commits made in the GitHub web interface** (edits, accepted suggestions, revert buttons) have the committer `GitHub <noreply@github.com>` (account `web-flow`). That account is not a team member and cannot be allowlisted by email, so these commits fail developer authorisation, just as they already fail domain-based identity checks. Make commits locally.
+- **Merge commits are evaluated.** Every commit in the pull request is checked, including merge commits, because a merge commit can carry arbitrary changes. `pull_requests.include_merge_commits: false` is rejected while any check is enforced. A merge made with GitHub's **Update branch** button has the committer `web-flow`, so it fails developer authorisation like other web-interface commits. Update branches locally (merge or rebase, then sign and push).
 - **Request budget.** See [Request budget and operating limits](#request-budget-and-operating-limits). A run over the limit fails closed.
 - **No direct-members-only mode.** Child-team members always count. GitHub's newer `inherited` flag on *List team members* is not used, so that Commit Trust stays on API version `2022-11-28`.
 - **One team per policy.** You cannot list several teams or combine teams with OR. Use a parent team, or the existing `github_membership.teams` list, which requires the account to be in **every** listed team.

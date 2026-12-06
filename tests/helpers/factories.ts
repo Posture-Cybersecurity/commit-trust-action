@@ -42,7 +42,7 @@ export function rawPolicy(overrides: DeepPartial = {}): Record<string, unknown> 
     },
     github_membership: { required: false },
     exceptions: { allowed_bots: [], allowed_emails: [] },
-    pull_requests: { verify_all_commits: true, include_merge_commits: false },
+    pull_requests: { verify_all_commits: true, include_merge_commits: true },
   };
   return merge(base, overrides);
 }
