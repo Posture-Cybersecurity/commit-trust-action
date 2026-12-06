@@ -254,6 +254,12 @@ describe('Merge commits are evaluated', { concurrency: 1 }, () => {
     const result = await runHarness({ commits: [alice, unsignedOutsiderMerge], policy: basePolicy });
     assert.equal(result.exitCode, 1);
     assert.equal(result.reportJson?.summary.commits, 2);
+    // Review finding I-1: the failure must come from the merge commit itself, not from another commit.
+    const bySha = new Map((result.reportJson?.commits ?? []).map((commit) => [commit.sha, commit]));
+    assert.equal(bySha.get(alice.sha)?.failedRequired, 0);
+    const merge = bySha.get(unsignedOutsiderMerge.sha);
+    assert.ok(merge && merge.failedRequired > 0);
+    assert.ok(merge.checks.some((check) => check.id === 'signature.verified' && check.status === 'failed' && check.code === 'UNSIGNED_COMMIT'));
   });
 
   it('a GitHub "Update branch" merge (committer web-flow) is evaluated and fails developer authorisation', async () => {
@@ -279,3 +285,209 @@ describe('Merge commits are evaluated', { concurrency: 1 }, () => {
     assert.ok(merge?.checks.some((check) => check.id === 'authorization.committer' && check.status === 'failed'));
   });
 });
+
+// Review finding CT-1: a mallory-written commit that uses alice's email, so GitHub links it to alice.
+const impersonation = commitDetail({
+  sha: '8'.repeat(40),
+  commit: {
+    message: 'written by mallory with alice email',
+    author: { name: 'Alice', email: 'alice@acme.com', date: null },
+    committer: { name: 'Alice', email: 'alice@acme.com', date: null },
+    verification: { verified: false, reason: 'unsigned', signature: null, payload: null, verified_at: null },
+  },
+});
+
+describe('Developer authorisation cannot be weakened by failure actions (CT-1)', { concurrency: 1 }, () => {
+  for (const key of ['unsigned_commit', 'invalid_signature', 'unverified_email', 'verification_unavailable', 'unauthorized_developer', 'developer_authorization_unavailable']) {
+    it(`rejects failure_policy.${key}: warn before evaluating any commit`, async () => {
+      const result = await runHarness({
+        commits: [impersonation],
+        policy: { ...teamPolicy, failure_policy: { [key]: 'warn' } },
+        withAppCredentials: true,
+        extraRoutes: teamRoutes({ alice: 'active' }),
+      });
+      assert.equal(result.exitCode, 1);
+      assert.equal(result.reportJson?.summary.result, 'error');
+      assert.equal(result.reportJson?.summary.commits, 0);
+      assert.equal(result.reportJson?.errors[0]?.code, 'CONFIG_INVALID');
+      assert.match(result.reportJson?.errors[0]?.message ?? '', new RegExp(`failure_policy\\.${key} is "warn" but must be "fail"`));
+      assert.ok(!result.calls.some((call) => call.url.includes('/memberships/')), 'no membership lookups for a rejected policy');
+    });
+  }
+
+  it('the impersonating commit fails under the default actions', async () => {
+    const result = await runHarness({ commits: [impersonation], policy: teamPolicy, withAppCredentials: true, extraRoutes: teamRoutes({ alice: 'active' }) });
+    assert.equal(result.exitCode, 1);
+    assert.ok(result.reportJson?.commits[0]?.checks.some((check) => check.id === 'signature.verified' && check.code === 'UNSIGNED_COMMIT' && check.status === 'failed'));
+  });
+});
+
+const BOT = { login: 'github-actions[bot]', id: 41898282, type: 'Bot' };
+const BOT_EMAIL = '41898282+github-actions[bot]@users.noreply.github.com';
+const botException = { allowed_bots: [{ login: 'github-actions[bot]', reason: 'release automation' }], allowed_emails: [] };
+
+describe('Bots never substitute for an authorised developer (CT-2)', { concurrency: 1 }, () => {
+  it('fails an all-bot commit with a GitHub-verified signature, without looking the bot up', async () => {
+    const allBot = commitDetail({
+      sha: '9'.repeat(40),
+      author: BOT,
+      committer: BOT,
+      commit: { ...commitDetail().commit, author: { name: 'github-actions[bot]', email: BOT_EMAIL, date: null }, committer: { name: 'github-actions[bot]', email: BOT_EMAIL, date: null } },
+    });
+    const result = await runHarness({ commits: [allBot], policy: { ...teamPolicy, exceptions: botException }, withAppCredentials: true, extraRoutes: teamRoutes({}) });
+    assert.equal(result.exitCode, 1);
+    const codes = Object.fromEntries(authChecks(result).map((check) => [check.id, `${check.status}:${check.code}`]));
+    assert.deepEqual(codes, {
+      'authorization.author': 'skipped:DEVELOPER_AUTHORIZATION_BOT_EXCEPTION',
+      'authorization.committer': 'failed:AUTOMATION_NOT_A_DEVELOPER',
+      'authorization.signer': 'failed:AUTOMATION_NOT_A_DEVELOPER',
+    });
+    assert.ok(!result.calls.some((call) => call.url.includes('/teams/') && call.url.includes('github-actions')));
+  });
+
+  const botAuthored = (committer: { login: string; email: string }, sha: string) =>
+    commitDetail({
+      sha,
+      author: BOT,
+      committer: { login: committer.login, id: 5, type: 'User' },
+      commit: { ...commitDetail().commit, author: { name: 'github-actions[bot]', email: BOT_EMAIL, date: null }, committer: { name: committer.login, email: committer.email, date: null } },
+    });
+
+  it('passes approved automation: a bot-authored change committed and signed by a team member', async () => {
+    const result = await runHarness({
+      commits: [botAuthored({ login: 'alice', email: 'alice@acme.com' }, 'c'.repeat(40))],
+      policy: { ...teamPolicy, exceptions: botException },
+      withAppCredentials: true,
+      extraRoutes: teamRoutes({ alice: 'active' }),
+    });
+    assert.equal(result.exitCode, 0);
+    assert.equal(authChecks(result).find((check) => check.id === 'authorization.committer')?.code, 'DEVELOPER_AUTHORIZED');
+  });
+
+  it('fails a bot-authored change committed by an unauthorised human', async () => {
+    const result = await runHarness({
+      commits: [botAuthored({ login: 'bob', email: 'bob@acme.com' }, 'd'.repeat(40))],
+      policy: { ...teamPolicy, exceptions: botException },
+      withAppCredentials: true,
+      extraRoutes: teamRoutes({ bob: 'absent' }),
+    });
+    assert.equal(result.exitCode, 1);
+    assert.equal(authChecks(result).find((check) => check.id === 'authorization.committer')?.code, 'NOT_A_TEAM_MEMBER');
+  });
+
+  it('a human cannot claim the bot exception with the bot name and email', async () => {
+    const fake = commitDetail({
+      sha: 'e'.repeat(40),
+      author: { login: 'mallory', id: 66, type: 'User' },
+      committer: { login: 'mallory', id: 66, type: 'User' },
+      commit: { ...commitDetail().commit, author: { name: 'github-actions[bot]', email: BOT_EMAIL, date: null }, committer: { name: 'github-actions[bot]', email: BOT_EMAIL, date: null } },
+    });
+    const result = await runHarness({ commits: [fake], policy: { ...teamPolicy, exceptions: botException }, withAppCredentials: true, extraRoutes: teamRoutes({ mallory: 'absent' }) });
+    assert.equal(result.exitCode, 1);
+    assert.ok(authChecks(result).every((check) => check.status === 'failed'));
+  });
+});
+
+describe('Warn-mode results are visibly not enforced (L-1)', { concurrency: 1 }, () => {
+  it('a pass that relied on a "warn" action is labelled in the report, job summary, annotation and status', async () => {
+    const result = await runHarness({ commits: [aliceUnsigned], policy: { ...basePolicy, failure_policy: { unsigned_commit: 'warn' } }, inputs: { 'INPUT_POST-STATUS': 'true' } });
+    assert.equal(result.exitCode, 0);
+    assert.equal(result.reportJson?.summary.result, 'passed');
+    assert.equal(result.reportJson?.summary.notEnforcedChecks, 1);
+    assert.ok(result.reportJson?.warnings.some((warning) => warning.startsWith('Not enforced: 1 check(s)')));
+    assert.match(result.summary, /PASSED, NOT FULLY ENFORCED/);
+    assert.match(result.stdout, /::warning::Commit Trust passed for 1 commit\(s\), but 1 check\(s\) set to "warn" were not enforced/);
+    const status = result.calls.find((call) => call.url.includes('/statuses/'));
+    assert.match(String(status?.body ?? ''), /not enforced/);
+  });
+
+  it('a fully enforced pass is not labelled', async () => {
+    const result = await runHarness({ commits: [alice] });
+    assert.equal(result.reportJson?.summary.notEnforcedChecks, 0);
+    assert.match(result.summary, /✅ PASSED/);
+    assert.doesNotMatch(result.summary, /NOT FULLY ENFORCED/);
+  });
+});
+
+describe('Login case, identity allowlists and Model C without organisation membership (L-2)', { concurrency: 1 }, () => {
+  const modelCOnly = { ...basePolicy, developer_authorization: teamPolicy.developer_authorization };
+
+  it('Model C works without github_membership: members pass, others fail, no organisation lookups', async () => {
+    const pass = await runHarness({ commits: [alice], policy: modelCOnly, withAppCredentials: true, extraRoutes: teamRoutes({ alice: 'active' }) });
+    assert.equal(pass.exitCode, 0);
+    assert.ok(!pass.calls.some((call) => call.url.includes('/orgs/acme/memberships/')));
+    const fail = await runHarness({ commits: [bob], policy: modelCOnly, withAppCredentials: true, extraRoutes: teamRoutes({ bob: 'absent' }) });
+    assert.equal(fail.exitCode, 1);
+    assert.ok(authChecks(fail).every((check) => check.code === 'NOT_A_TEAM_MEMBER'));
+  });
+
+  it('a mixed-case login is looked up once and authorised', async () => {
+    const mixedCase = commitDetail({ sha: 'f'.repeat(40), author: { login: 'Alice', id: 1, type: 'User' }, committer: { login: 'ALICE', id: 1, type: 'User' } });
+    const routes: MockRoute[] = [
+      teamRoutes({})[0]!,
+      { url: (url) => url.toLowerCase().endsWith(`${teamPath}/memberships/alice`), body: { state: 'active', role: 'member' } },
+    ];
+    const result = await runHarness({ commits: [mixedCase], policy: modelCOnly, withAppCredentials: true, extraRoutes: routes });
+    assert.equal(result.exitCode, 0);
+    assert.equal(result.calls.filter((call) => call.url.toLowerCase().includes('/memberships/alice')).length, 1);
+  });
+
+  it('an identity approved through allowed_github_users still needs developer authorisation', async () => {
+    const policy = { ...modelCOnly, identity: { require_verified_github_identity: true, allowed_domains: ['example.org'], allowed_github_users: ['alice', 'bob'] } };
+    const ok = await runHarness({ commits: [alice], policy, withAppCredentials: true, extraRoutes: teamRoutes({ alice: 'active' }) });
+    assert.equal(ok.exitCode, 0);
+    assert.equal(ok.reportJson?.commits[0]?.identity.committer?.matchedBy, 'allowed_github_user');
+    const no = await runHarness({ commits: [bob], policy, withAppCredentials: true, extraRoutes: teamRoutes({ bob: 'absent' }) });
+    assert.equal(no.exitCode, 1);
+    assert.equal(no.reportJson?.commits[0]?.identity.committer?.matchedBy, 'allowed_github_user');
+    assert.ok(authChecks(no).every((check) => check.status === 'failed' && check.code === 'NOT_A_TEAM_MEMBER'));
+  });
+});
+
+describe('GitHub merge methods (I-3)', { concurrency: 1 }, () => {
+  const githubCommitted = (sha: string, parents: string[]) =>
+    commitDetail({
+      sha,
+      parents: parents.map((parent) => ({ sha: parent })),
+      committer: { login: 'web-flow', id: 19864447, type: 'User' },
+      commit: { ...commitDetail().commit, committer: { name: 'GitHub', email: 'noreply@github.com', date: null } },
+    });
+  const compare = (shas: string[]): MockRoute => ({ url: (url) => url.includes('/compare/'), body: { total_commits: shas.length, commits: shas.map((sha) => ({ sha })) } });
+
+  it('a squash or rebase merge pushed to the default branch fails authorisation: GitHub is the committer', async () => {
+    const squash = githubCommitted('a1'.repeat(20), ['b'.repeat(40)]);
+    const result = await runHarness({
+      eventName: 'push',
+      payload: { before: 'b'.repeat(40), after: squash.sha, ref: 'refs/heads/main', repository: { id: 1, full_name: 'acme/widgets' } },
+      commits: [squash],
+      policy: modelCOnlyPolicy(),
+      withAppCredentials: true,
+      extraRoutes: [compare([squash.sha]), ...teamRoutes({ alice: 'active' })],
+    });
+    assert.equal(result.exitCode, 1);
+    const codes = Object.fromEntries(authChecks(result).map((check) => [check.id, check.code]));
+    assert.equal(codes['authorization.author'], 'DEVELOPER_AUTHORIZED');
+    assert.equal(codes['authorization.committer'], 'AUTOMATION_NOT_A_DEVELOPER');
+  });
+
+  it('a merge queue (merge_group) fails authorisation on the merge commit GitHub creates', async () => {
+    const queued = githubCommitted('a2'.repeat(20), ['b'.repeat(40), alice.sha]);
+    const result = await runHarness({
+      eventName: 'merge_group',
+      payload: { merge_group: { base_sha: 'b'.repeat(40), head_sha: queued.sha } },
+      defaultBranch: 'main',
+      commits: [alice, queued],
+      policy: modelCOnlyPolicy(),
+      withAppCredentials: true,
+      extraRoutes: [compare([alice.sha, queued.sha]), ...teamRoutes({ alice: 'active' })],
+    });
+    assert.equal(result.exitCode, 1);
+    const bySha = new Map((result.reportJson?.commits ?? []).map((commit) => [commit.sha, commit]));
+    assert.equal(bySha.get(alice.sha)?.failedRequired, 0);
+    assert.ok(bySha.get(queued.sha)?.checks.some((check) => check.id === 'authorization.committer' && check.code === 'AUTOMATION_NOT_A_DEVELOPER'));
+  });
+});
+
+function modelCOnlyPolicy() {
+  return { ...basePolicy, developer_authorization: teamPolicy.developer_authorization };
+}

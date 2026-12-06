@@ -50,12 +50,15 @@ All three roles are checked so that no one can launder work through someone else
 
 If a role is not linked to any GitHub account, the check fails as `DEVELOPER_IDENTITY_UNVERIFIED`.
 
-**Bots.** Entries in `exceptions.allowed_bots` skip developer authorisation (`DEVELOPER_AUTHORIZATION_BOT_EXCEPTION`). A role counts as a bot only when both of these hold:
+**Bots and automation.** A bot never stands in for an authorised developer. Bots commit on behalf of whoever drives them (a workflow, a dependency update, an issue comment), so a bot that could satisfy authorisation would let anyone with access to that automation pass.
 
-- GitHub reports the linked account as type `Bot`.
-- Its login ends in `[bot]` and is listed in `exceptions.allowed_bots`.
+- **Committer and signer:** a bot account (login ending in `[bot]`) or GitHub's `web-flow` account always fails with `AUTOMATION_NOT_A_DEVELOPER`, even when the bot is listed in `exceptions.allowed_bots`. No team lookup is made for it.
+- **Author:** an author listed in `exceptions.allowed_bots` is skipped (`DEVELOPER_AUTHORIZATION_BOT_EXCEPTION`). The author line is not authenticated, so it is never trusted on its own; the committer must still be an authorised developer.
+- A bot login cannot be listed in `developer_authorization.allowlist.github_users` (the schema accepts only user logins), and `web-flow` is rejected.
 
-User accounts cannot contain `[` in their login. Because signatures are required, a human cannot sign as a bot's noreply address, so a human cannot claim a bot exception. Each role is evaluated on its own. If a bot authors a commit but a human commits it, the human committer must still be authorised. Signature and other checks still apply to bots.
+A role counts as an allowed bot only when GitHub reports the linked account as type `Bot`, its login ends in `[bot]`, and it is listed in `exceptions.allowed_bots`. User accounts cannot contain `[` in their login, so a human cannot claim a bot exception.
+
+**Approved automation** therefore needs an authorised developer to take responsibility for the change: check out the bot's branch, commit (for example `git commit --amend --no-edit -S`, or `git rebase --exec 'git commit --amend --no-edit -S' <base>`), and push. The bot stays the author; the authorised developer is the signed committer. Bot-only pull requests, such as unmodified Dependabot or Renovate pull requests, fail developer authorisation.
 
 ## 3. Model B: explicit developer allowlist
 
@@ -121,7 +124,7 @@ None of the following counts as membership. Each is reported as `DEVELOPER_AUTHO
 - `403` (missing permission)
 - the team is not found
 - a team belonging to another organisation
-- `429` or a rate-limited `403`
+- `429` or a rate-limited `403`, including GitHub's secondary rate limit (a `403` with `retry-after` or a "secondary rate limit" message). These are reported as a rate limit, not as a missing permission; re-run the job later.
 - `5xx` responses
 - timeouts
 - malformed responses
@@ -206,8 +209,9 @@ This is the same permission as the existing organisation membership check. An Ap
 | `NOT_A_TEAM_MEMBER` | failed | Model C: the account is not on the team, or was removed. |
 | `TEAM_MEMBERSHIP_PENDING` | failed | Model C: the team invitation was not accepted. |
 | `DEVELOPER_IDENTITY_UNVERIFIED` | failed | GitHub did not link the role to an account. |
+| `AUTOMATION_NOT_A_DEVELOPER` | failed | The committer or signer is a bot or GitHub's `web-flow` account. |
 | `DEVELOPER_AUTHORIZATION_UNAVAILABLE` | unavailable (required failure) | Model C: membership could not be established. |
-| `DEVELOPER_AUTHORIZATION_BOT_EXCEPTION` | skipped | A configured, genuine bot account. |
+| `DEVELOPER_AUTHORIZATION_BOT_EXCEPTION` | skipped | The author is a configured, genuine bot account. Only the author role can be skipped. |
 
 Check ids are `authorization.author`, `authorization.committer` and `authorization.signer`. Each check runs under a different engine:
 
@@ -216,9 +220,17 @@ Check ids are `authorization.author`, `authorization.committer` and `authorizati
 
 Failure actions:
 
-- `failure_policy.unauthorized_developer` and `failure_policy.developer_authorization_unavailable` default to `fail`.
-- `warn` is allowed for a staged rollout. While either key is `warn`, the control does **not** enforce: an unauthorised developer, missing App credentials or a GitHub outage are reported but the run passes. Return both keys to `fail` when the rollout ends.
-- `ignore` is rejected while `developer_authorization.required` is true.
+While `developer_authorization.required` is true, these failure actions must be `fail` (the default). The policy is rejected with `CONFIG_INVALID` before any commit is evaluated, and the error names the setting, if any of them is `warn` or `ignore`:
+
+| Setting | Why it must be `fail` |
+|---|---|
+| `unauthorized_developer` | Otherwise an unauthorised developer passes. |
+| `developer_authorization_unavailable` | Otherwise a developer whose authorisation could not be checked passes. |
+| `unsigned_commit`, `invalid_signature`, `unverified_email`, `verification_unavailable` | Otherwise a commit without a GitHub-verified signature can use an authorised developer's email and pass as that developer. |
+
+For a staged rollout, use `policy.enforcement: audit`. Violations are then reported as `failed` and the job exits successfully, with an audit-mode warning.
+
+Policies without developer authorisation may still use `warn`. A run that passes only because a check was set to `warn` is labelled **PASSED, NOT FULLY ENFORCED** in the job summary, with a `::warning::` annotation, a `Not enforced` report warning, `summary.notEnforcedChecks` in the JSON report, and "not enforced" in the commit status description.
 
 ## 6. Deploying for 100 employees and 40 authorised developers
 
@@ -241,7 +253,7 @@ Failure actions:
    7. In the organisation's or repository's **Secrets and variables → Actions**, create the secrets `COMMIT_TRUST_APP_ID`, `COMMIT_TRUST_INSTALLATION_ID` and `COMMIT_TRUST_APP_PRIVATE_KEY` (the full contents of the `.pem` file). Then delete the downloaded `.pem` file.
 
    The App can read organisation and team membership and nothing else. It cannot read code or write anything.
-4. **Update the policy** on the protected default branch (see [`examples/policies/developer-team.yml`](../examples/policies/developer-team.yml)). Start with `policy.enforcement: audit` or `failure_policy.unauthorized_developer: warn`.
+4. **Update the policy** on the protected default branch (see [`examples/policies/developer-team.yml`](../examples/policies/developer-team.yml)). Start with `policy.enforcement: audit`. `warn` is not accepted for developer authorisation (see [section 5](#5-check-codes)).
 5. **Pass the App inputs** in the workflow, and pin the Action to a full commit SHA that contains this feature:
 
    ```yaml
@@ -267,7 +279,29 @@ Failure actions:
    - From a developer on the team: expect `DEVELOPER_AUTHORIZED`.
    - From an employee not on the team: expect `NOT_A_TEAM_MEMBER`.
    - From a team member's unsigned commit: expect `UNSIGNED_COMMIT`, which shows authorisation does not override signatures.
-7. **Enforce.** Set `enforcement: enforce`. Then add a branch ruleset on the default branch (**Settings → Rules → Rulesets → New branch ruleset**) with **Require status checks to pass**, and select the Commit Trust job. Without that ruleset, a failing check does not block merging. Also turn on **Require branches to be up to date before merging** (see [section 7](#7-revocation-and-stale-passing-checks)).
+7. **Enforce.** Set `enforcement: enforce`, and make Commit Trust a merge requirement that contributors cannot edit. Read [Protecting the enforcement workflow](#protecting-the-enforcement-workflow) first: a status check from a workflow file that the pull request itself can change is not a trusted boundary. Also turn on **Require branches to be up to date before merging** (see [section 7](#7-revocation-and-stale-passing-checks)).
+
+### Protecting the enforcement workflow
+
+For `pull_request` events, GitHub runs the workflow file as it exists in the pull request. Anyone who can open a pull request, including from a fork, can change that file: delete the Commit Trust step, set the `enforcement` input to `audit`, or replace the job with one that always succeeds. The job then reports success under the same name. Commit Trust reads its **policy** from the protected base branch, but it cannot protect the **workflow** that runs it. A workflow that the pull request can modify must not be the only enforcement boundary.
+
+The GitHub controls below are not equivalent. Choose them in this order.
+
+| Control | What it protects | What it does not protect |
+|---|---|---|
+| **Required workflow** (an organisation ruleset with **Require workflows to pass before merging**) | The workflow file lives in a separate repository and runs at a ref the organisation chooses. A pull request in the target repository cannot change or remove it. **This is the recommended enforcement boundary.** | It is configured by organisation owners and depends on your GitHub plan; check GitHub's documentation for availability. Validate it on a test repository first, including how it receives the App secrets. |
+| **Branch protection or ruleset: Require status checks to pass** | Blocks merging while the named check is failing or missing. | It matches the check by name. A pull request that edits the workflow file can produce a passing check with the same name. Restricting the check to the GitHub Actions source does not help, because the modified workflow also runs on GitHub Actions. Required alone, it is not a trusted boundary. |
+| **CODEOWNERS with Require review from Code Owners**, covering `.github/workflows/` and `.github/commit-trust.yml` | A designated owner must approve any pull request that changes the workflow or the policy. | The modified workflow still runs and can report success; protection depends on the reviewer noticing the change. It does not stop a pull request from merging on a green check if the owner approves by mistake, and it only covers paths listed in CODEOWNERS. It is a useful second layer, **not** a substitute for a required workflow. |
+| **Workflow permissions and token restrictions** (`permissions: contents: read`, read-only default `GITHUB_TOKEN`, fork pull request approval) | Limit what a workflow run can write. Fork pull requests receive a read-only token and no secrets, so Model C fails closed for them. | A same-repository contributor who edits the workflow can request broader permissions in the file. None of these settings stop the check from being removed or replaced. |
+
+Recommended configuration for a repository that enforces developer authorisation:
+
+1. Run Commit Trust as a **required workflow** from a repository that only security owners can change, pinned to a full commit SHA of this Action.
+2. Add **CODEOWNERS** review for `.github/workflows/` and the policy file as a second layer.
+3. Keep the default `GITHUB_TOKEN` read-only and require approval for workflows from fork pull requests.
+4. If you cannot use required workflows, treat Commit Trust as a reporting control: a required status check from a workflow in the same repository is only as strong as the review of workflow changes.
+
+Commit Trust does not change any of these settings.
 
 **Day-to-day administration (no policy change):**
 
@@ -304,13 +338,19 @@ How the ruleset settings interact with this:
 
 3. Confirm that each re-run failed with `NOT_A_TEAM_MEMBER` for the removed account.
 
-Until step 2 is done, anyone with merge rights can merge a pull request that passed earlier. On busy repositories, **Require branches to be up to date before merging** narrows that window. A merge queue that runs Commit Trust on the `merge_group` event would re-evaluate at merge time, but that configuration has not been validated with this feature.
+Until step 2 is done, anyone with merge rights can merge a pull request that passed earlier. On busy repositories, **Require branches to be up to date before merging** narrows that window. A merge queue does not help with developer authorisation: GitHub creates the queued merge commits, so a `merge_group` run fails them (see [Known limitations](#8-known-limitations)).
 
 ## 8. Known limitations
 
 - **Passing checks are not revoked automatically.** A check stays green until a re-run, as described in section 7.
-- **Commits made in the GitHub web interface** (edits, accepted suggestions, revert buttons) have the committer `GitHub <noreply@github.com>` (account `web-flow`). That account is not a team member and cannot be allowlisted by email, so these commits fail developer authorisation, just as they already fail domain-based identity checks. Make commits locally.
+- **Commits made in the GitHub web interface** (edits, accepted suggestions, revert buttons) have the committer `GitHub <noreply@github.com>` (account `web-flow`). These commits fail developer authorisation with `AUTOMATION_NOT_A_DEVELOPER`, and `web-flow` cannot be allowlisted. They already fail domain-based identity checks. Make commits locally.
 - **Merge commits are evaluated.** Every commit in the pull request is checked, including merge commits, because a merge commit can carry arbitrary changes. `pull_requests.include_merge_commits: false` is rejected while any check is enforced. A merge made with GitHub's **Update branch** button has the committer `web-flow`, so it fails developer authorisation like other web-interface commits. Update branches locally (merge or rebase, then sign and push).
+- **GitHub merge methods.** Commit Trust authorises the commits in a pull request before it is merged. Commits that GitHub itself creates have the committer `web-flow` and fail developer authorisation:
+  - **Update branch** button: the merge commit added to the pull request fails. Update branches locally.
+  - **Squash and merge** and **Rebase and merge:** the commits GitHub writes to the base branch are committed by `web-flow`. A Commit Trust run on `push` to the default branch with developer authorisation required fails for them. Run developer authorisation on `pull_request` only, not on pushes to the protected branch.
+  - **Merge queue** (`merge_group`): the merge commits GitHub creates for the queue fail. Developer authorisation is not compatible with a merge queue.
+  - **Create a merge commit:** the merge commit is created after the check has passed and is not evaluated at pull-request time; a later `push` run would fail it for the same reason.
+- **Bot-only pull requests fail.** See [Bots and automation](#2-which-identity-must-be-authorised). An authorised developer must re-commit and sign a bot's changes.
 - **Request budget.** See [Request budget and operating limits](#request-budget-and-operating-limits). A run over the limit fails closed.
 - **No direct-members-only mode.** Child-team members always count. GitHub's newer `inherited` flag on *List team members* is not used, so that Commit Trust stays on API version `2022-11-28`.
 - **One team per policy.** You cannot list several teams or combine teams with OR. Use a parent team, or the existing `github_membership.teams` list, which requires the account to be in **every** listed team.

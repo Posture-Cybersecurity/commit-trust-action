@@ -392,6 +392,11 @@ export async function runAction(deps: RunDependencies = {}): Promise<RunResult> 
     if (summary.result === 'failed' && enforcement === 'audit') {
       warnings.push('Audit mode: violations were reported but the job exits successfully. Dependent jobs are not blocked.');
     }
+    if (summary.notEnforcedChecks > 0) {
+      warnings.push(
+        `Not enforced: ${summary.notEnforcedChecks} check(s) did not meet the policy but are set to "warn" in failure_policy, so they did not fail this run.`,
+      );
+    }
     if (excluded.length > 0) warnings.push(`${excluded.length} commit(s) were excluded: ${excluded.map((entry) => entry.sha.slice(0, 12)).join(', ')}`);
 
     const report = buildRunReport({
@@ -443,7 +448,7 @@ export async function runAction(deps: RunDependencies = {}): Promise<RunResult> 
         context: inputs.statusContext,
         description:
           summary.result === 'passed'
-            ? `Commit Trust passed (${summary.commits} commits)`
+            ? `Commit Trust passed (${summary.commits} commits)${summary.notEnforcedChecks > 0 ? `, ${summary.notEnforcedChecks} check(s) not enforced` : ''}`
             : `Commit Trust ${summary.result}: ${summary.requiredFailures} required failure(s)`,
         logger,
       });
@@ -459,6 +464,10 @@ export async function runAction(deps: RunDependencies = {}): Promise<RunResult> 
       write(`::warning::Commit Trust found violations but is running in audit mode.\n`);
     } else if (summary.result === 'partial') {
       write(`::warning::Commit Trust completed only a partial verification (delegated engines).\n`);
+    } else if (summary.notEnforcedChecks > 0) {
+      write(
+        `::warning::${escapeWorkflowData(`Commit Trust passed for ${summary.commits} commit(s), but ${summary.notEnforcedChecks} check(s) set to "warn" were not enforced.`)}\n`,
+      );
     } else {
       write(`::notice::Commit Trust passed for ${summary.commits} commit(s).\n`);
     }

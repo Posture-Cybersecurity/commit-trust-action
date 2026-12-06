@@ -48,6 +48,17 @@ const FAILURE_DEFAULTS: Record<string, FailureAction> = {
   developer_authorization_unavailable: 'fail',
 };
 
+const IMPERSONATION_RISK = 'a commit without a GitHub-verified signature could pass as an authorised developer by using their email';
+/** Failure actions that must stay "fail" while developer authorisation is required, with the risk a weaker action opens. */
+const AUTHORIZATION_FAIL_ONLY: ReadonlyArray<[string, string]> = [
+  ['unauthorized_developer', 'an unauthorised developer would pass'],
+  ['developer_authorization_unavailable', 'a developer whose authorisation could not be checked would pass'],
+  ['unsigned_commit', IMPERSONATION_RISK],
+  ['invalid_signature', IMPERSONATION_RISK],
+  ['unverified_email', IMPERSONATION_RISK],
+  ['verification_unavailable', IMPERSONATION_RISK],
+];
+
 export function formatSchemaErrors(errors: ErrorObject[] | null | undefined): string[] {
   if (!errors) return [];
   return errors.map((error) => {
@@ -362,12 +373,20 @@ function assertSemantics(policy: CommitTrustPolicy): void {
     if (!policy.identity.verifyAuthor && !policy.identity.verifyCommitter && !policy.identity.verifySigner) {
       problems.push('developer_authorization.required is true but no identity role is evaluated; authorisation would not be asserted');
     }
-    if (ignored('unauthorized_developer') || ignored('developer_authorization_unavailable')) {
-      problems.push('developer authorisation failure actions cannot be "ignore" when developer_authorization.required is true');
+    // A "warn" or "ignore" here lets an unauthorised developer pass, either directly or by impersonating an authorised developer's email.
+    for (const [key, risk] of AUTHORIZATION_FAIL_ONLY) {
+      const action = policy.failurePolicy[key] ?? 'fail';
+      if (action !== 'fail') {
+        problems.push(`failure_policy.${key} is "${action}" but must be "fail" when developer_authorization.required is true: ${risk}`);
+      }
     }
     // Without a GitHub-verified signature, anyone can put an authorised developer's email in a commit and GitHub links it to that account.
     if (!policy.signatures.required) {
       problems.push('developer_authorization.required needs signatures.required: true; without a verified signature the linked account can be impersonated');
+    }
+    // GitHub's own committer account signs every web, Update branch and squash commit, so allowlisting it would authorise anyone with write access.
+    if (auth.allowlist.githubUsers.includes('web-flow')) {
+      problems.push('developer_authorization.allowlist.github_users cannot include web-flow: GitHub commits as web-flow on behalf of anyone with write access');
     }
     // Only the committer email is bound by the signature; the author email is never authenticated.
     if (!policy.identity.verifyCommitter && !policy.identity.verifySigner) {

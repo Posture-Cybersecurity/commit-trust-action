@@ -58,7 +58,11 @@ developer_authorization:
 - **`github_team` (recommended):** the author, committer and signer must each be active members of the team. Administrators manage the roster in GitHub without editing the policy. The GitHub App needs only Organization → Members: read.
 - **`allowlist`:** explicit `github_users` and verified `emails` listed in the policy.
 
-Missing credentials, missing permissions and API failures fail closed. See [`docs/DEVELOPER-AUTHORIZATION.md`](docs/DEVELOPER-AUTHORIZATION.md) for the full semantics, the GitHub App setup and a worked deployment for 100 employees with 40 developers.
+Missing credentials, missing permissions and API failures fail closed. Signatures are required, the signature and authorisation failure actions must be `fail`, and a bot never satisfies authorisation: the signed committer must be an authorised human.
+
+On `pull_request`, the workflow that runs Commit Trust comes from the pull request itself, so enforce it through an organisation required workflow rather than a same-repository status check alone (see [Protecting the enforcement workflow](docs/DEVELOPER-AUTHORIZATION.md#protecting-the-enforcement-workflow)).
+
+See [`docs/DEVELOPER-AUTHORIZATION.md`](docs/DEVELOPER-AUTHORIZATION.md) for the full semantics, the GitHub App setup and a worked deployment for 100 employees with 40 developers.
 
 ## Policy trust boundary
 

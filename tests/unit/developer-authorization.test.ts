@@ -121,12 +121,6 @@ describe('developer authorisation policy', () => {
       }),
       /no identity role is evaluated/,
     );
-    for (const key of ['unauthorized_developer', 'developer_authorization_unavailable']) {
-      expectConfigError(
-        rawPolicy({ failure_policy: { [key]: 'ignore' }, developer_authorization: { required: true, model: 'allowlist', allowlist: { github_users: ['alice'] } } }),
-        /cannot be "ignore"/,
-      );
-    }
     expectConfigError(rawPolicy({ developer_authorization: { required: true, model: 'everyone' } }), /schema validation/);
     expectConfigError(rawPolicy({ developer_authorization: { required: true, model: 'github_team', github_team: { organization: ORG, team: 'Bad Slug' } } }), /schema validation/);
     expectConfigError(rawPolicy({ developer_authorization: { required: true, allowed_everyone: true } }), /schema validation/);
@@ -141,6 +135,29 @@ describe('developer authorisation policy', () => {
     );
     assert.equal(makePolicy({ identity: { verify_committer: false }, developer_authorization: allowlist }).identity.verifySigner, true);
     assert.equal(makePolicy({ identity: { verify_signer: false }, developer_authorization: allowlist }).identity.verifyCommitter, true);
+  });
+
+  it('requires "fail" for every authorisation and signature failure action (review finding CT-1)', () => {
+    const allowlist = { required: true, model: 'allowlist', allowlist: { github_users: ['alice'] } };
+    const keys = ['unauthorized_developer', 'developer_authorization_unavailable', 'unsigned_commit', 'invalid_signature', 'unverified_email', 'verification_unavailable'];
+    for (const key of keys) {
+      for (const action of ['warn', 'ignore']) {
+        expectConfigError(
+          rawPolicy({ failure_policy: { [key]: action }, developer_authorization: allowlist }),
+          new RegExp(`failure_policy\\.${key} is "${action}" but must be "fail" when developer_authorization\\.required is true`),
+        );
+      }
+    }
+    // Valid: every action explicitly "fail".
+    const explicit = makePolicy({ failure_policy: Object.fromEntries(keys.map((key) => [key, 'fail'])), developer_authorization: allowlist });
+    assert.ok(keys.every((key) => explicit.failurePolicy[key] === 'fail'));
+    // Unchanged for v0.1.0 policies: without developer authorisation, signature actions may still be "warn".
+    for (const key of ['unsigned_commit', 'invalid_signature', 'unverified_email', 'verification_unavailable']) {
+      assert.equal(makePolicy({ failure_policy: { [key]: 'warn' } }).failurePolicy[key], 'warn');
+    }
+    // Audit mode stays available for a staged rollout: violations are reported as failed, not passed.
+    assert.equal(makePolicy({ policy: { enforcement: 'audit' }, developer_authorization: allowlist }).policy.enforcement, 'audit');
+    expectConfigError(rawPolicy({ developer_authorization: { ...allowlist, allowlist: { github_users: ['alice', 'Web-Flow'] } } }), /cannot include web-flow/);
   });
 
   it('evaluates merge commits by default and refuses to skip them while a check is enforced (review finding H-1)', () => {
@@ -219,30 +236,66 @@ describe('Model B: explicit developer allowlist', () => {
     assert.deepEqual(byId, { 'authorization.author': 'passed', 'authorization.committer': 'failed', 'authorization.signer': 'failed' });
   });
 
-  it('skips only genuine configured bots and never lets a bot exception cover a human committer', async () => {
+  describe('bots never substitute for an authorised developer (review finding CT-2)', () => {
+    const DEPENDABOT_EMAIL = '49699333+dependabot[bot]@users.noreply.github.com';
     const policy = allowlistPolicy({ github_users: ['alice'] }, { exceptions: { allowed_bots: ['dependabot[bot]'] } });
-    const bot = await evaluate(policy, commitDetail(person('dependabot[bot]', '49699333+dependabot[bot]@users.noreply.github.com', 'Bot')));
-    assert.ok(authChecks(bot).every((check) => check.status === 'skipped' && check.code === 'DEVELOPER_AUTHORIZATION_BOT_EXCEPTION'));
+    const botAuthored = (committerLogin: string, committerEmail: string) =>
+      commitDetail({
+        ...person('dependabot[bot]', DEPENDABOT_EMAIL, 'Bot'),
+        committer: { login: committerLogin, id: 9, type: 'User' },
+        commit: { ...person('dependabot[bot]', DEPENDABOT_EMAIL, 'Bot').commit, committer: { name: committerLogin, email: committerEmail, date: null } },
+      });
+    const byId = (report: Awaited<ReturnType<typeof evaluate>>) => Object.fromEntries(authChecks(report).map((check) => [check.id, `${check.status}:${check.code}`]));
 
-    const fakeBot = await evaluate(policy, commitDetail(person('dependabot[bot]', 'x@acme.com', 'User')));
-    assert.ok(authChecks(fakeBot).every((check) => check.status === 'failed'));
-
-    const botAuthorHumanCommitter = commitDetail({
-      ...person('dependabot[bot]', '49699333+dependabot[bot]@users.noreply.github.com', 'Bot'),
-      committer: { login: 'mallory', id: 9, type: 'User' },
-      commit: {
-        ...person('dependabot[bot]', '49699333+dependabot[bot]@users.noreply.github.com', 'Bot').commit,
-        committer: { name: 'Mallory', email: 'mallory@acme.com', date: null },
-      },
+    it('fails an all-bot commit even though the bot is an allowed exception', async () => {
+      const report = await evaluate(policy, commitDetail(person('dependabot[bot]', DEPENDABOT_EMAIL, 'Bot')));
+      assert.equal(report.outcome, 'failed');
+      assert.deepEqual(byId(report), {
+        'authorization.author': 'skipped:DEVELOPER_AUTHORIZATION_BOT_EXCEPTION',
+        'authorization.committer': 'failed:AUTOMATION_NOT_A_DEVELOPER',
+        'authorization.signer': 'failed:AUTOMATION_NOT_A_DEVELOPER',
+      });
     });
-    const mixed = await evaluate(policy, botAuthorHumanCommitter);
-    assert.equal(mixed.outcome, 'failed');
-    assert.equal(authChecks(mixed).find((check) => check.id === 'authorization.committer')?.code, 'DEVELOPER_NOT_AUTHORIZED');
+
+    it('passes approved automation: a bot-authored change committed and signed by an authorised developer', async () => {
+      const report = await evaluate(policy, botAuthored('alice', 'alice@acme.com'));
+      assert.equal(report.outcome, 'passed');
+      assert.deepEqual(byId(report), {
+        'authorization.author': 'skipped:DEVELOPER_AUTHORIZATION_BOT_EXCEPTION',
+        'authorization.committer': 'passed:DEVELOPER_AUTHORIZED',
+        'authorization.signer': 'passed:DEVELOPER_AUTHORIZED',
+      });
+    });
+
+    it('fails a bot-authored change committed by an unauthorised human', async () => {
+      const report = await evaluate(policy, botAuthored('mallory', 'mallory@acme.com'));
+      assert.equal(report.outcome, 'failed');
+      assert.equal(byId(report)['authorization.committer'], 'failed:DEVELOPER_NOT_AUTHORIZED');
+    });
+
+    it('fails a human account using a bot name (GitHub reports type User)', async () => {
+      const report = await evaluate(policy, commitDetail(person('dependabot[bot]', 'x@acme.com', 'User')));
+      assert.ok(authChecks(report).every((check) => check.status === 'failed'));
+    });
+
+    it('fails a bot or web-flow committer even when listed as a developer or a team member, without a team lookup', async () => {
+      // A bot login cannot be listed as a developer at all: the schema accepts only GitHub user logins.
+      expectConfigError(rawPolicy({ developer_authorization: { required: true, model: 'allowlist', allowlist: { github_users: ['renovate[bot]'] } } }), /schema validation/);
+
+      const { github, calls } = client([teamRoute, memberRoute('web-flow', { body: { state: 'active' } })]);
+      const webFlow = commitDetail({
+        ...person('alice', 'alice@acme.com'),
+        committer: { login: 'web-flow', id: 19864447, type: 'User' },
+        commit: { ...person('alice', 'alice@acme.com').commit, committer: { name: 'GitHub', email: 'noreply@github.com', date: null } },
+      });
+      const team = await evaluate(teamPolicy(), webFlow, authorizer(github));
+      assert.equal(byId(team)['authorization.committer'], 'failed:AUTOMATION_NOT_A_DEVELOPER');
+      assert.ok(!calls.some((call) => call.url.includes('/memberships/web-flow')));
+    });
   });
 
-  it('downgrades to a warning only when the failure policy explicitly says warn', async () => {
-    const report = await evaluate(allowlistPolicy({ github_users: ['bob'] }, { failure_policy: { unauthorized_developer: 'warn' } }), commitDetail());
-    assert.ok(authChecks(report).every((check) => check.status === 'warned'));
+  it('matches a mixed-case GitHub login on the commit against a lower-case allowlist (review finding L-2)', async () => {
+    const report = await evaluate(allowlistPolicy({ github_users: ['alice'] }), commitDetail(person('Alice', 'alice@acme.com')));
     assert.equal(report.outcome, 'passed');
   });
 });
@@ -315,6 +368,13 @@ describe('Model C: GitHub Team authorisation', () => {
       const result = await authorizer(github).check('alice');
       assert.equal(result.status, 'TEAM_AUTHORIZATION_UNAVAILABLE', `status ${response.status}`);
     }
+    // Review finding I-2: a secondary rate limit is a 403 with quota remaining; it must not be reported as a missing permission.
+    const secondary = { status: 403, body: { message: 'You have exceeded a secondary rate limit.' }, headers: { 'retry-after': '60', 'x-ratelimit-remaining': '4000' } };
+    const { github } = client([teamRoute, memberRoute('alice', secondary)]);
+    const result = await authorizer(github).check('alice');
+    assert.equal(result.status, 'TEAM_AUTHORIZATION_UNAVAILABLE');
+    assert.match(result.message, /secondary rate limit/);
+    assert.doesNotMatch(result.message, /Members: read/);
   });
 
   it('recovers from a transient failure through the bounded client retry', async () => {

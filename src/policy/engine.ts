@@ -71,6 +71,7 @@ export function summarize(input: SummaryInput): RunSummary {
     failedCommits,
     checks: counts,
     requiredFailures,
+    notEnforcedChecks: checks.filter((check) => check.status === 'warned' || (check.status === 'unavailable' && !isFailure(check, input.policy))).length,
     delegatedEngines: requiredDelegated,
   };
 }

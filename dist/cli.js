@@ -14638,7 +14638,7 @@ var commit_trust_schema_default = {
     developerAuthorization: {
       type: "object",
       additionalProperties: false,
-      description: "Independent developer-authorisation control. When required, every evaluated author, committer and signer must be an authorised developer IN ADDITION to every other configured check. Domain, email or user identity allowlists and email exceptions never satisfy it. Configured bot exceptions (GitHub type Bot only) are skipped.",
+      description: "Independent developer-authorisation control. When required, every evaluated author, committer and signer must be an authorised developer IN ADDITION to every other configured check. Domain, email or user identity allowlists and email exceptions never satisfy it. A bot or web-flow committer or signer always fails; a configured bot exception (GitHub type Bot only) skips only the author role. Requires signatures and fail-only signature and authorisation failure actions.",
       properties: {
         required: {
           type: "boolean",
@@ -14882,6 +14882,15 @@ var FAILURE_DEFAULTS = {
   unauthorized_developer: "fail",
   developer_authorization_unavailable: "fail"
 };
+var IMPERSONATION_RISK = "a commit without a GitHub-verified signature could pass as an authorised developer by using their email";
+var AUTHORIZATION_FAIL_ONLY = [
+  ["unauthorized_developer", "an unauthorised developer would pass"],
+  ["developer_authorization_unavailable", "a developer whose authorisation could not be checked would pass"],
+  ["unsigned_commit", IMPERSONATION_RISK],
+  ["invalid_signature", IMPERSONATION_RISK],
+  ["unverified_email", IMPERSONATION_RISK],
+  ["verification_unavailable", IMPERSONATION_RISK]
+];
 function formatSchemaErrors(errors) {
   if (!errors) return [];
   return errors.map((error) => {
@@ -15137,11 +15146,17 @@ function assertSemantics(policy) {
     if (!policy.identity.verifyAuthor && !policy.identity.verifyCommitter && !policy.identity.verifySigner) {
       problems.push("developer_authorization.required is true but no identity role is evaluated; authorisation would not be asserted");
     }
-    if (ignored("unauthorized_developer") || ignored("developer_authorization_unavailable")) {
-      problems.push('developer authorisation failure actions cannot be "ignore" when developer_authorization.required is true');
+    for (const [key, risk] of AUTHORIZATION_FAIL_ONLY) {
+      const action = policy.failurePolicy[key] ?? "fail";
+      if (action !== "fail") {
+        problems.push(`failure_policy.${key} is "${action}" but must be "fail" when developer_authorization.required is true: ${risk}`);
+      }
     }
     if (!policy.signatures.required) {
       problems.push("developer_authorization.required needs signatures.required: true; without a verified signature the linked account can be impersonated");
+    }
+    if (auth.allowlist.githubUsers.includes("web-flow")) {
+      problems.push("developer_authorization.allowlist.github_users cannot include web-flow: GitHub commits as web-flow on behalf of anyone with write access");
     }
     if (!policy.identity.verifyCommitter && !policy.identity.verifySigner) {
       problems.push("developer_authorization.required needs identity.verify_committer or identity.verify_signer; the author alone can be impersonated");

@@ -33,12 +33,13 @@ export async function evaluateDeveloperAuthorization(
   });
 
   // matchedBy is only "allowed_bot" when GitHub reported type Bot for a configured [bot] login, which a user account cannot have.
-  if (evaluation.matchedBy === 'allowed_bot') {
+  // The author line is never authenticated, so an allowed bot author is skipped; the signature-bound roles below still need an authorised human.
+  if (evaluation.matchedBy === 'allowed_bot' && role === 'author') {
     return {
       ...base,
       status: 'skipped',
       code: 'DEVELOPER_AUTHORIZATION_BOT_EXCEPTION',
-      message: `Developer authorisation does not apply to ${evaluation.githubLogin}, an explicitly configured bot exception.`,
+      message: `${evaluation.githubLogin} is an allowed bot author; the committer must still be an authorised developer.`,
     };
   }
 
@@ -47,6 +48,16 @@ export async function evaluateDeveloperAuthorization(
     return failed(
       'DEVELOPER_IDENTITY_UNVERIFIED',
       `The ${role} is not linked by GitHub to an account (unverified or unknown email), so it cannot be an authorised developer.`,
+    );
+  }
+
+  // Bots and GitHub's web-flow account commit on behalf of whoever drives them, so they never stand in for an authorised developer.
+  // GitHub user logins cannot contain "[", so a "[bot]" suffix is always a GitHub App bot account.
+  if (role !== 'author' && (login.toLowerCase().endsWith('[bot]') || login.toLowerCase() === 'web-flow')) {
+    return failed(
+      'AUTOMATION_NOT_A_DEVELOPER',
+      `The ${role} is ${login}, an automated account. Developer authorisation needs an authorised developer to commit and sign the change; an allowed bot does not substitute for one.`,
+      { login },
     );
   }
 

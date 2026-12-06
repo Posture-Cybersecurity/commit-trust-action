@@ -22,4 +22,4 @@ developer_authorization:
 exceptions:
   allowed_bots:
     - login: dependabot[bot]
-      reason: Dependency updates; bots are exempt from human developer authorisation
+      reason: Dependabot may author dependency updates; an authorised developer must commit and sign them

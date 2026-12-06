@@ -14604,10 +14604,11 @@ var GitHubClient = class {
           throw new CommitTrustError("AUTH_INVALID", "GitHub rejected the authentication token (401). Check github-token or GitHub App credentials.");
         }
         if (response.status === 403 || response.status === 429) {
-          const rateLimited = response.headers.get("x-ratelimit-remaining") === "0" || response.status === 429;
+          const secondary = response.headers.has("retry-after") || /rate limit/i.test(text);
+          const rateLimited = response.headers.get("x-ratelimit-remaining") === "0" || response.status === 429 || secondary;
           throw new CommitTrustError(
             rateLimited ? "API_UNAVAILABLE" : "API_FORBIDDEN",
-            rateLimited ? `GitHub API rate limit exhausted; verification is unavailable (status ${response.status}).` : `GitHub API denied the request (403). The token lacks a required permission or the resource is restricted.`,
+            rateLimited ? `GitHub API rate limit ${secondary ? "(secondary rate limit) " : ""}reached; verification is unavailable (status ${response.status}). This is not a permissions problem; re-run the job later.` : `GitHub API denied the request (403). The token lacks a required permission or the resource is restricted.`,
             { details: { path: redactPath(path5), documentation: response.headers.get("x-accepted-github-permissions") ?? void 0 } }
           );
         }
@@ -15630,7 +15631,7 @@ var commit_trust_schema_default = {
     developerAuthorization: {
       type: "object",
       additionalProperties: false,
-      description: "Independent developer-authorisation control. When required, every evaluated author, committer and signer must be an authorised developer IN ADDITION to every other configured check. Domain, email or user identity allowlists and email exceptions never satisfy it. Configured bot exceptions (GitHub type Bot only) are skipped.",
+      description: "Independent developer-authorisation control. When required, every evaluated author, committer and signer must be an authorised developer IN ADDITION to every other configured check. Domain, email or user identity allowlists and email exceptions never satisfy it. A bot or web-flow committer or signer always fails; a configured bot exception (GitHub type Bot only) skips only the author role. Requires signatures and fail-only signature and authorisation failure actions.",
       properties: {
         required: {
           type: "boolean",
@@ -15930,6 +15931,7 @@ function summarize(input) {
     failedCommits,
     checks: counts,
     requiredFailures,
+    notEnforcedChecks: checks.filter((check) => check.status === "warned" || check.status === "unavailable" && !isFailure(check, input.policy)).length,
     delegatedEngines: requiredDelegated
   };
 }
@@ -15973,6 +15975,15 @@ var FAILURE_DEFAULTS = {
   unauthorized_developer: "fail",
   developer_authorization_unavailable: "fail"
 };
+var IMPERSONATION_RISK = "a commit without a GitHub-verified signature could pass as an authorised developer by using their email";
+var AUTHORIZATION_FAIL_ONLY = [
+  ["unauthorized_developer", "an unauthorised developer would pass"],
+  ["developer_authorization_unavailable", "a developer whose authorisation could not be checked would pass"],
+  ["unsigned_commit", IMPERSONATION_RISK],
+  ["invalid_signature", IMPERSONATION_RISK],
+  ["unverified_email", IMPERSONATION_RISK],
+  ["verification_unavailable", IMPERSONATION_RISK]
+];
 function formatSchemaErrors(errors) {
   if (!errors) return [];
   return errors.map((error) => {
@@ -16228,11 +16239,17 @@ function assertSemantics(policy) {
     if (!policy.identity.verifyAuthor && !policy.identity.verifyCommitter && !policy.identity.verifySigner) {
       problems.push("developer_authorization.required is true but no identity role is evaluated; authorisation would not be asserted");
     }
-    if (ignored("unauthorized_developer") || ignored("developer_authorization_unavailable")) {
-      problems.push('developer authorisation failure actions cannot be "ignore" when developer_authorization.required is true');
+    for (const [key, risk] of AUTHORIZATION_FAIL_ONLY) {
+      const action = policy.failurePolicy[key] ?? "fail";
+      if (action !== "fail") {
+        problems.push(`failure_policy.${key} is "${action}" but must be "fail" when developer_authorization.required is true: ${risk}`);
+      }
     }
     if (!policy.signatures.required) {
       problems.push("developer_authorization.required needs signatures.required: true; without a verified signature the linked account can be impersonated");
+    }
+    if (auth.allowlist.githubUsers.includes("web-flow")) {
+      problems.push("developer_authorization.allowlist.github_users cannot include web-flow: GitHub commits as web-flow on behalf of anyone with write access");
     }
     if (!policy.identity.verifyCommitter && !policy.identity.verifySigner) {
       problems.push("developer_authorization.required needs identity.verify_committer or identity.verify_signer; the author alone can be impersonated");
@@ -16794,12 +16811,12 @@ async function evaluateDeveloperAuthorization(evaluation, policy, subject, teamA
     message,
     detail
   });
-  if (evaluation.matchedBy === "allowed_bot") {
+  if (evaluation.matchedBy === "allowed_bot" && role === "author") {
     return {
       ...base,
       status: "skipped",
       code: "DEVELOPER_AUTHORIZATION_BOT_EXCEPTION",
-      message: `Developer authorisation does not apply to ${evaluation.githubLogin}, an explicitly configured bot exception.`
+      message: `${evaluation.githubLogin} is an allowed bot author; the committer must still be an authorised developer.`
     };
   }
   const login = evaluation.githubLogin;
@@ -16807,6 +16824,13 @@ async function evaluateDeveloperAuthorization(evaluation, policy, subject, teamA
     return failed(
       "DEVELOPER_IDENTITY_UNVERIFIED",
       `The ${role} is not linked by GitHub to an account (unverified or unknown email), so it cannot be an authorised developer.`
+    );
+  }
+  if (role !== "author" && (login.toLowerCase().endsWith("[bot]") || login.toLowerCase() === "web-flow")) {
+    return failed(
+      "AUTOMATION_NOT_A_DEVELOPER",
+      `The ${role} is ${login}, an automated account. Developer authorisation needs an authorised developer to commit and sign the change; an allowed bot does not substitute for one.`,
+      { login }
     );
   }
   if (auth.model === "allowlist") {
@@ -17720,6 +17744,7 @@ function writeErrorReport(input) {
       failedCommits: 0,
       checks: { passed: 0, failed: 0, warned: 0, skipped: 0, delegated: 0, unavailable: 0 },
       requiredFailures: 0,
+      notEnforcedChecks: 0,
       delegatedEngines: []
     },
     warnings: [],
@@ -17792,7 +17817,8 @@ function escapeCell(value) {
 function renderSummaryMarkdown(report, maxCommitRows = 50) {
   const { summary, context, policy } = report;
   const lines = [];
-  const badge = summary.result === "passed" ? "\u2705 PASSED" : summary.result === "failed" ? "\u274C FAILED" : summary.result === "partial" ? "\u26A0\uFE0F PARTIAL" : "\u{1F6D1} ERROR";
+  const notEnforced = summary.notEnforcedChecks ?? 0;
+  const badge = summary.result === "passed" ? notEnforced > 0 ? "\u26A0\uFE0F PASSED, NOT FULLY ENFORCED" : "\u2705 PASSED" : summary.result === "failed" ? "\u274C FAILED" : summary.result === "partial" ? "\u26A0\uFE0F PARTIAL" : "\u{1F6D1} ERROR";
   lines.push(`## Commit Trust \u2014 ${badge}`);
   lines.push("");
   lines.push(`**Mode:** \`${report.enforcement}\` \xB7 **Policy:** \`${policy.path}\` @ \`${policy.sha ? policy.sha.slice(0, 12) : policy.source}\``);
@@ -17804,6 +17830,11 @@ function renderSummaryMarkdown(report, maxCommitRows = 50) {
   if (summary.delegatedEngines.length > 0) {
     lines.push(
       `**Delegated required engines:** ${summary.delegatedEngines.map((engine) => `\`${engine}\``).join(", ")} \u2014 this run is partial and must not be the only merge gate.`
+    );
+  }
+  if (notEnforced > 0) {
+    lines.push(
+      `**Not enforced:** ${notEnforced} check(s) did not meet the policy but are set to \`warn\` in \`failure_policy\`, so they did not fail this run.`
     );
   }
   lines.push("");
@@ -18198,6 +18229,11 @@ async function runAction(deps = {}) {
     if (summary.result === "failed" && enforcement === "audit") {
       warnings.push("Audit mode: violations were reported but the job exits successfully. Dependent jobs are not blocked.");
     }
+    if (summary.notEnforcedChecks > 0) {
+      warnings.push(
+        `Not enforced: ${summary.notEnforcedChecks} check(s) did not meet the policy but are set to "warn" in failure_policy, so they did not fail this run.`
+      );
+    }
     if (excluded.length > 0) warnings.push(`${excluded.length} commit(s) were excluded: ${excluded.map((entry) => entry.sha.slice(0, 12)).join(", ")}`);
     const report = buildRunReport({
       context,
@@ -18243,7 +18279,7 @@ async function runAction(deps = {}) {
         sha: discovery.headSha,
         state: summary.result === "passed" ? "success" : summary.result === "partial" ? "failure" : "failure",
         context: inputs.statusContext,
-        description: summary.result === "passed" ? `Commit Trust passed (${summary.commits} commits)` : `Commit Trust ${summary.result}: ${summary.requiredFailures} required failure(s)`,
+        description: summary.result === "passed" ? `Commit Trust passed (${summary.commits} commits)${summary.notEnforcedChecks > 0 ? `, ${summary.notEnforcedChecks} check(s) not enforced` : ""}` : `Commit Trust ${summary.result}: ${summary.requiredFailures} required failure(s)`,
         logger
       });
     }
@@ -18260,6 +18296,11 @@ async function runAction(deps = {}) {
     } else if (summary.result === "partial") {
       write(`::warning::Commit Trust completed only a partial verification (delegated engines).
 `);
+    } else if (summary.notEnforcedChecks > 0) {
+      write(
+        `::warning::${escapeWorkflowData(`Commit Trust passed for ${summary.commits} commit(s), but ${summary.notEnforcedChecks} check(s) set to "warn" were not enforced.`)}
+`
+      );
     } else {
       write(`::notice::Commit Trust passed for ${summary.commits} commit(s).
 `);

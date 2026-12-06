@@ -184,7 +184,7 @@
     "developerAuthorization": {
       "type": "object",
       "additionalProperties": false,
-      "description": "Independent developer-authorisation control. When required, every evaluated author, committer and signer must be an authorised developer IN ADDITION to every other configured check. Domain, email or user identity allowlists and email exceptions never satisfy it. Configured bot exceptions (GitHub type Bot only) are skipped.",
+      "description": "Independent developer-authorisation control. When required, every evaluated author, committer and signer must be an authorised developer IN ADDITION to every other configured check. Domain, email or user identity allowlists and email exceptions never satisfy it. A bot or web-flow committer or signer always fails; a configured bot exception (GitHub type Bot only) skips only the author role. Requires signatures and fail-only signature and authorisation failure actions.",
       "properties": {
         "required": {
           "type": "boolean",
