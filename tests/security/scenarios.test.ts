@@ -342,7 +342,7 @@ describe('Scenario L/M/N/Q/R: workflow and policy integrity', { concurrency: 1 }
         verify_committer: false,
         verify_signer: false,
       },
-      pull_requests: { verify_all_commits: true, include_merge_commits: false },
+      pull_requests: { verify_all_commits: true, include_merge_commits: true },
     };
     const result = await runHarness({ commits: [bot], policy, withAppCredentials: true, inputs: { 'INPUT_GITHUB-APP-ID': '' } });
     assert.equal(result.reportJson?.commits[0]?.identity.author?.matchedBy, 'allowed_bot');

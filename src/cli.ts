@@ -262,6 +262,11 @@ function policyValidate(args: Args, stdout: (text: string) => void): number {
     membershipRequired: policy.githubMembership.required,
     organization: policy.githubMembership.organization,
     teams: policy.githubMembership.teams,
+    developerAuthorization: policy.developerAuthorization.required
+      ? policy.developerAuthorization.model === 'github_team'
+        ? `github_team (${policy.developerAuthorization.githubTeam.organization}/${policy.developerAuthorization.githubTeam.team})`
+        : `allowlist (${policy.developerAuthorization.allowlist.githubUsers.length} users, ${policy.developerAuthorization.allowlist.emails.length} emails)`
+      : 'not required',
     allowedBots: policy.exceptions.allowedBots.map((bot) => bot.login),
     limits: policy.limits,
   };
@@ -279,6 +284,7 @@ function policyValidate(args: Args, stdout: (text: string) => void): number {
         `Domains:     ${summary.allowedDomains.join(', ') || '(none)'}`,
         `DNS proof:   ${summary.domainVerificationRequired ? `required (${summary.challenges.join(', ') || 'no challenges'})` : 'not required'}`,
         `Membership:  ${summary.membershipRequired ? `required (${summary.organization})` : 'not required'}`,
+        `Developers:  ${summary.developerAuthorization}`,
         `Bots:        ${summary.allowedBots.join(', ') || '(none)'}`,
         '',
         'The file matches schema version 1 and passed the security invariants.',

@@ -2,6 +2,8 @@ import Ajv, { type ErrorObject, type ValidateFunction } from 'ajv';
 import schema from '../../schema/commit-trust.schema.json';
 import { CommitTrustError } from '../errors.js';
 import { parseDomain } from '../lib/domain.js';
+import { parseEmail } from '../lib/email.js';
+import { requiredEngines } from '../policy/engine.js';
 import type { CommitTrustPolicy, FailureAction, NormalizedBotException, NormalizedEmailException } from './types.js';
 
 const ajv = new Ajv({ allErrors: true, strict: false, allowUnionTypes: true });
@@ -42,7 +44,20 @@ const FAILURE_DEFAULTS: Record<string, FailureAction> = {
   non_member: 'fail',
   membership_unavailable: 'fail',
   verification_unavailable: 'fail',
+  unauthorized_developer: 'fail',
+  developer_authorization_unavailable: 'fail',
 };
+
+const IMPERSONATION_RISK = 'a commit without a GitHub-verified signature could pass as an authorised developer by using their email';
+/** Failure actions that must stay "fail" while developer authorisation is required, with the risk a weaker action opens. */
+const AUTHORIZATION_FAIL_ONLY: ReadonlyArray<[string, string]> = [
+  ['unauthorized_developer', 'an unauthorised developer would pass'],
+  ['developer_authorization_unavailable', 'a developer whose authorisation could not be checked would pass'],
+  ['unsigned_commit', IMPERSONATION_RISK],
+  ['invalid_signature', IMPERSONATION_RISK],
+  ['unverified_email', IMPERSONATION_RISK],
+  ['verification_unavailable', IMPERSONATION_RISK],
+];
 
 export function formatSchemaErrors(errors: ErrorObject[] | null | undefined): string[] {
   if (!errors) return [];
@@ -81,6 +96,9 @@ export function normalizePolicy(raw: unknown): CommitTrustPolicy {
   const domain = obj(root.domain_verification) ?? {};
   const challenge = obj(domain.challenge) ?? {};
   const membership = obj(root.github_membership) ?? {};
+  const authorization = obj(root.developer_authorization) ?? {};
+  const authorizationAllowlist = obj(authorization.allowlist) ?? {};
+  const authorizationTeam = obj(authorization.github_team) ?? {};
   const exceptions = obj(root.exceptions) ?? {};
   const pullRequests = obj(root.pull_requests) ?? {};
   const failurePolicyRaw = obj(root.failure_policy) ?? {};
@@ -180,13 +198,26 @@ export function normalizePolicy(raw: unknown): CommitTrustPolicy {
       teams: unique(strArray(membership.teams)),
       requireActiveState: bool(membership.require_active_state, true),
     },
+    developerAuthorization: {
+      required: bool(authorization.required, false),
+      model: authorization.model === 'allowlist' || authorization.model === 'github_team' ? authorization.model : null,
+      allowlist: {
+        githubUsers: unique(strArray(authorizationAllowlist.github_users).map((login) => login.toLowerCase())),
+        emails: unique(strArray(authorizationAllowlist.emails).map(canonicalAllowlistEmail)),
+      },
+      githubTeam: {
+        organization: typeof authorizationTeam.organization === 'string' ? authorizationTeam.organization : null,
+        team: typeof authorizationTeam.team === 'string' ? authorizationTeam.team : null,
+      },
+    },
     exceptions: {
       allowedBots,
       allowedEmails: allowedEmailExceptions,
     },
     pullRequests: {
       verifyAllCommits: true,
-      includeMergeCommits: bool(pullRequests.include_merge_commits, false),
+      // A merge commit can carry arbitrary changes, so it is evaluated unless the policy opts out (only allowed in audit mode with no required engine).
+      includeMergeCommits: bool(pullRequests.include_merge_commits, true),
     },
     failurePolicy,
     limits: {
@@ -208,6 +239,21 @@ export function normalizePolicy(raw: unknown): CommitTrustPolicy {
 
 function unique(values: string[]): string[] {
   return [...new Set(values)];
+}
+
+/**
+ * Canonical form used on both sides of a developer-allowlist email match. An
+ * entry the strict commit-email parser would reject can never match, so it is
+ * a configuration error rather than a silently dead entry.
+ */
+export function canonicalAllowlistEmail(value: string): string {
+  try {
+    return parseEmail(value.trim()).address.toLowerCase();
+  } catch (error) {
+    throw new CommitTrustError('CONFIG_INVALID', `developer_authorization.allowlist.emails entry "${value}" is not a valid email address: ${(error as Error).message}`, {
+      cause: error,
+    });
+  }
 }
 
 /**
@@ -304,6 +350,55 @@ function assertSemantics(policy: CommitTrustPolicy): void {
   }
   if (policy.githubMembership.required && ignored('non_member')) {
     problems.push('non_member cannot be "ignore" when github_membership.required is true');
+  }
+
+  const auth = policy.developerAuthorization;
+  if (auth.required) {
+    if (!auth.model) {
+      problems.push('developer_authorization.model must be "allowlist" or "github_team" when developer_authorization.required is true');
+    }
+    if (auth.model === 'allowlist' && auth.allowlist.githubUsers.length === 0 && auth.allowlist.emails.length === 0) {
+      problems.push('developer_authorization.allowlist must list at least one github_users or emails entry; an empty allowlist would authorise nobody');
+    }
+    if (auth.model === 'github_team') {
+      if (!auth.githubTeam.organization) problems.push('developer_authorization.github_team.organization is required for the github_team model');
+      if (!auth.githubTeam.team) problems.push('developer_authorization.github_team.team is required for the github_team model');
+      const membershipOrg = policy.githubMembership.organization;
+      if (membershipOrg && auth.githubTeam.organization && membershipOrg.toLowerCase() !== auth.githubTeam.organization.toLowerCase()) {
+        problems.push(
+          `developer_authorization.github_team.organization (${auth.githubTeam.organization}) must match github_membership.organization (${membershipOrg})`,
+        );
+      }
+    }
+    if (!policy.identity.verifyAuthor && !policy.identity.verifyCommitter && !policy.identity.verifySigner) {
+      problems.push('developer_authorization.required is true but no identity role is evaluated; authorisation would not be asserted');
+    }
+    // A "warn" or "ignore" here lets an unauthorised developer pass, either directly or by impersonating an authorised developer's email.
+    for (const [key, risk] of AUTHORIZATION_FAIL_ONLY) {
+      const action = policy.failurePolicy[key] ?? 'fail';
+      if (action !== 'fail') {
+        problems.push(`failure_policy.${key} is "${action}" but must be "fail" when developer_authorization.required is true: ${risk}`);
+      }
+    }
+    // Without a GitHub-verified signature, anyone can put an authorised developer's email in a commit and GitHub links it to that account.
+    if (!policy.signatures.required) {
+      problems.push('developer_authorization.required needs signatures.required: true; without a verified signature the linked account can be impersonated');
+    }
+    // GitHub's own committer account signs every web, Update branch and squash commit, so allowlisting it would authorise anyone with write access.
+    if (auth.allowlist.githubUsers.includes('web-flow')) {
+      problems.push('developer_authorization.allowlist.github_users cannot include web-flow: GitHub commits as web-flow on behalf of anyone with write access');
+    }
+    // Only the committer email is bound by the signature; the author email is never authenticated.
+    if (!policy.identity.verifyCommitter && !policy.identity.verifySigner) {
+      problems.push('developer_authorization.required needs identity.verify_committer or identity.verify_signer; the author alone can be impersonated');
+    }
+  }
+
+  // Any identity, domain or signature rule can fail a run in enforce mode, not only required engines (review finding R4-1).
+  if (!policy.pullRequests.includeMergeCommits && (policy.policy.enforcement === 'enforce' || requiredEngines(policy).length > 0)) {
+    problems.push(
+      'pull_requests.include_merge_commits cannot be false in enforce mode or while any check is required: a skipped merge commit could carry unverified changes',
+    );
   }
 
   if (problems.length > 0) {

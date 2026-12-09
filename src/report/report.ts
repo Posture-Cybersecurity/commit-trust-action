@@ -210,6 +210,7 @@ export function writeErrorReport(input: {
       failedCommits: 0,
       checks: { passed: 0, failed: 0, warned: 0, skipped: 0, delegated: 0, unavailable: 0 },
       requiredFailures: 0,
+      notEnforcedChecks: 0,
       delegatedEngines: [],
     },
     warnings: [],
@@ -292,8 +293,17 @@ function escapeCell(value: string): string {
 export function renderSummaryMarkdown(report: RunReport, maxCommitRows = 50): string {
   const { summary, context, policy } = report;
   const lines: string[] = [];
+  const notEnforced = summary.notEnforcedChecks ?? 0;
   const badge =
-    summary.result === 'passed' ? '✅ PASSED' : summary.result === 'failed' ? '❌ FAILED' : summary.result === 'partial' ? '⚠️ PARTIAL' : '🛑 ERROR';
+    summary.result === 'passed'
+      ? notEnforced > 0
+        ? '⚠️ PASSED, NOT FULLY ENFORCED'
+        : '✅ PASSED'
+      : summary.result === 'failed'
+        ? '❌ FAILED'
+        : summary.result === 'partial'
+          ? '⚠️ PARTIAL'
+          : '🛑 ERROR';
 
   lines.push(`## Commit Trust — ${badge}`);
   lines.push('');
@@ -308,6 +318,11 @@ export function renderSummaryMarkdown(report: RunReport, maxCommitRows = 50): st
   if (summary.delegatedEngines.length > 0) {
     lines.push(
       `**Delegated required engines:** ${summary.delegatedEngines.map((engine) => `\`${engine}\``).join(', ')} — this run is partial and must not be the only merge gate.`,
+    );
+  }
+  if (notEnforced > 0) {
+    lines.push(
+      `**Not enforced:** ${notEnforced} check(s) did not meet the policy but are set to \`warn\` or \`ignore\` in \`failure_policy\`, so they did not fail this run.`,
     );
   }
   lines.push('');

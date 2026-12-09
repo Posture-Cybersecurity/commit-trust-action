@@ -83,6 +83,21 @@ describe('GitHub client resilience', () => {
     }
   });
 
+  it('reports a secondary rate limit (403 with remaining quota) as unavailable, not as a permission failure (review finding I-2)', async () => {
+    const cases: Array<[Record<string, string>, string]> = [
+      [{ 'retry-after': '60', 'x-ratelimit-remaining': '4000' }, '{"message":"forbidden"}'],
+      [{ 'x-ratelimit-remaining': '4000' }, '{"message":"You have exceeded a secondary rate limit. Please wait a few minutes before you try again."}'],
+    ];
+    for (const [headers, body] of cases) {
+      const fetchImpl = (async () => new Response(body, { status: 403, headers: { 'content-type': 'application/json', ...headers } })) as typeof fetch;
+      await assert.rejects(
+        () => client(fetchImpl, { retries: 0 }).get('/x'),
+        (error: unknown) =>
+          error instanceof CommitTrustError && error.code === 'API_UNAVAILABLE' && /secondary rate limit/.test(error.message) && /not a permissions problem/.test(error.message),
+      );
+    }
+  });
+
   it('times out a hanging request', async () => {
     const fetchImpl = ((_url: string, init?: RequestInit) =>
       new Promise((_resolve, reject) => {

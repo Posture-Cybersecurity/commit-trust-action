@@ -8,6 +8,7 @@ import { asString, getPath, isFullSha, isZeroSha, parseJson, type JsonValue } fr
 import { GitHubClient } from '../github/client.js';
 import { createInstallationClient } from '../github/app.js';
 import { MembershipChecker } from '../github/membership.js';
+import { TeamAuthorizer } from '../github/team.js';
 import { discoverCommits, fetchCommitDetails, type CommitDiscoveryResult, type GithubCommitDetail } from '../github/commits.js';
 import { loadPolicy } from '../config/load.js';
 import type { CommitTrustPolicy, LoadedPolicy } from '../config/types.js';
@@ -248,6 +249,13 @@ export async function runAction(deps: RunDependencies = {}): Promise<RunResult> 
 
     const policy = loaded.policy;
     enforcement = inputs.enforcement ?? policy.policy.enforcement;
+    // The enforcement input can turn an audit policy into an enforcing run, which policy validation cannot see (review finding R4-1).
+    if (enforcement === 'enforce' && !policy.pullRequests.includeMergeCommits) {
+      throw new CommitTrustError(
+        'CONFIG_INVALID',
+        'pull_requests.include_merge_commits cannot be false when the run enforces: a skipped merge commit could carry unverified changes',
+      );
+    }
     const limits = {
       maxCommits: inputs.maxCommits ?? policy.limits.maxCommits,
       maxApiRequests: inputs.maxApiRequests ?? policy.limits.maxApiRequests,
@@ -283,10 +291,20 @@ export async function runAction(deps: RunDependencies = {}): Promise<RunResult> 
     context = buildContext(env, repository, eventName, discovery);
     warnings.push(...discovery.notes);
 
+    // ---- Fetch commit details ----
+    const { details, errors: fetchErrors } = await fetchCommitDetails(
+      client,
+      repository.owner,
+      repository.name,
+      discovery.shas,
+      policy.limits.concurrency,
+    );
+
     // ---- Membership client (customer-owned GitHub App) ----
     let membershipClient: GitHubClient | null = null;
     let membershipUnavailableReason: string | undefined;
-    const membershipNeeded = policy.githubMembership.required && selection.executed.includes('membership');
+    const teamAuthorization = policy.developerAuthorization.required && policy.developerAuthorization.model === 'github_team';
+    const membershipNeeded = (policy.githubMembership.required || teamAuthorization) && selection.executed.includes('membership');
     const credentials = appCredentialState(inputs);
     if (membershipNeeded && !credentials.complete) {
       membershipUnavailableReason = `GitHub App credentials are missing (${credentials.missing.join(', ')}). Membership cannot be verified.`;
@@ -298,7 +316,7 @@ export async function runAction(deps: RunDependencies = {}): Promise<RunResult> 
           {
             apiBaseUrl: env.GITHUB_API_URL,
             timeoutMs: limits.apiTimeoutMs,
-            maxRequests: Math.min(50, limits.maxApiRequests),
+            maxRequests: appRequestBudget(policy, details.values(), limits.maxApiRequests, inputs.retries ?? policy.limits.retries),
             retries: inputs.retries ?? policy.limits.retries,
             logger,
             redactor,
@@ -319,20 +337,21 @@ export async function runAction(deps: RunDependencies = {}): Promise<RunResult> 
       logger,
       unavailableReason: membershipUnavailableReason,
     });
+    const teamAuthorizer =
+      teamAuthorization && policy.developerAuthorization.githubTeam.organization && policy.developerAuthorization.githubTeam.team
+        ? new TeamAuthorizer({
+            client: membershipClient,
+            organization: policy.developerAuthorization.githubTeam.organization,
+            team: policy.developerAuthorization.githubTeam.team,
+            logger,
+            unavailableReason: membershipUnavailableReason,
+          })
+        : null;
     const domainVerifier = new DomainVerifier({
       resolver: deps.dnsResolver ?? createDnsResolver(limits.dnsTimeoutMs),
       policy,
       logger,
     });
-
-    // ---- Fetch commit details ----
-    const { details, errors: fetchErrors } = await fetchCommitDetails(
-      client,
-      repository.owner,
-      repository.name,
-      discovery.shas,
-      policy.limits.concurrency,
-    );
 
     const evaluated: CommitReport[] = [];
     const excluded = [...discovery.excluded];
@@ -357,6 +376,7 @@ export async function runAction(deps: RunDependencies = {}): Promise<RunResult> 
           domainVerifier,
           membership,
           membershipUnavailableReason,
+          teamAuthorizer,
         }),
       );
     }
@@ -378,6 +398,11 @@ export async function runAction(deps: RunDependencies = {}): Promise<RunResult> 
     }
     if (summary.result === 'failed' && enforcement === 'audit') {
       warnings.push('Audit mode: violations were reported but the job exits successfully. Dependent jobs are not blocked.');
+    }
+    if (summary.notEnforcedChecks > 0) {
+      warnings.push(
+        `Not enforced: ${summary.notEnforcedChecks} check(s) did not meet the policy but are set to "warn" or "ignore" in failure_policy, so they did not fail this run.`,
+      );
     }
     if (excluded.length > 0) warnings.push(`${excluded.length} commit(s) were excluded: ${excluded.map((entry) => entry.sha.slice(0, 12)).join(', ')}`);
 
@@ -430,7 +455,7 @@ export async function runAction(deps: RunDependencies = {}): Promise<RunResult> 
         context: inputs.statusContext,
         description:
           summary.result === 'passed'
-            ? `Commit Trust passed (${summary.commits} commits)`
+            ? `Commit Trust passed (${summary.commits} commits)${summary.notEnforcedChecks > 0 ? `, ${summary.notEnforcedChecks} check(s) not enforced` : ''}`
             : `Commit Trust ${summary.result}: ${summary.requiredFailures} required failure(s)`,
         logger,
       });
@@ -446,6 +471,10 @@ export async function runAction(deps: RunDependencies = {}): Promise<RunResult> 
       write(`::warning::Commit Trust found violations but is running in audit mode.\n`);
     } else if (summary.result === 'partial') {
       write(`::warning::Commit Trust completed only a partial verification (delegated engines).\n`);
+    } else if (summary.notEnforcedChecks > 0) {
+      write(
+        `::warning::${escapeWorkflowData(`Commit Trust passed for ${summary.commits} commit(s), but ${summary.notEnforcedChecks} check(s) set to "warn" or "ignore" were not enforced.`)}\n`,
+      );
     } else {
       write(`::notice::Commit Trust passed for ${summary.commits} commit(s).\n`);
     }
@@ -487,6 +516,30 @@ export async function runAction(deps: RunDependencies = {}): Promise<RunResult> 
     }
     return { exitCode: 1, report: null };
   }
+}
+
+/**
+ * Request budget for the GitHub App client. It covers every planned membership
+ * and team lookup for the distinct accounts in this run, with room for each to
+ * be retried. It is never below the v0.1.0 fixed budget of 50 and never above
+ * limits.max_api_requests. Exceeding it still fails closed.
+ */
+export function appRequestBudget(
+  policy: CommitTrustPolicy,
+  details: Iterable<GithubCommitDetail>,
+  maxApiRequests: number,
+  retries: number,
+): number {
+  const logins = new Set<string>();
+  for (const detail of details) {
+    if (policy.identity.verifyAuthor && detail.author?.login) logins.add(detail.author.login.toLowerCase());
+    // The signer role uses the committer's account.
+    if ((policy.identity.verifyCommitter || policy.identity.verifySigner) && detail.committer?.login) logins.add(detail.committer.login.toLowerCase());
+  }
+  const team = policy.developerAuthorization.required && policy.developerAuthorization.model === 'github_team' ? 1 : 0;
+  const perLogin = (policy.githubMembership.required ? 1 + policy.githubMembership.teams.length : 0) + team;
+  const planned = logins.size * perLogin + team;
+  return Math.min(maxApiRequests, Math.max(50, planned * (1 + Math.max(0, retries))));
 }
 
 export function exitCodeFor(result: RunReport['summary']['result'], enforcement: 'audit' | 'enforce'): number {

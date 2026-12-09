@@ -14,6 +14,7 @@
     "identity": { "$ref": "#/definitions/identity" },
     "domain_verification": { "$ref": "#/definitions/domainVerification" },
     "github_membership": { "$ref": "#/definitions/githubMembership" },
+    "developer_authorization": { "$ref": "#/definitions/developerAuthorization" },
     "exceptions": { "$ref": "#/definitions/exceptions" },
     "pull_requests": { "$ref": "#/definitions/pullRequests" },
     "failure_policy": { "$ref": "#/definitions/failurePolicy" },
@@ -180,6 +181,60 @@
         }
       }
     },
+    "developerAuthorization": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Independent developer-authorisation control. When required, every evaluated author, committer and signer must be an authorised developer IN ADDITION to every other configured check. Domain, email or user identity allowlists and email exceptions never satisfy it. A bot or web-flow committer or signer always fails; a configured bot exception (GitHub type Bot only) skips only the author role. Requires signatures and fail-only signature and authorisation failure actions.",
+      "properties": {
+        "required": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enforce developer authorisation. When false the block is not evaluated and v0.1.0 behaviour is unchanged."
+        },
+        "model": {
+          "enum": ["allowlist", "github_team"],
+          "description": "allowlist (Model B): explicit GitHub users and verified emails in this policy. github_team (Model C): active membership of one GitHub Team, read through the customer-owned GitHub App."
+        },
+        "allowlist": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Model B. An identity is authorised when its GitHub-linked login is in github_users, or its GitHub-linked email is in emails. An identity GitHub did not link to an account is never authorised.",
+          "properties": {
+            "github_users": {
+              "type": "array",
+              "items": { "$ref": "#/definitions/githubLogin" },
+              "uniqueItems": true,
+              "default": [],
+              "description": "GitHub logins, matched case-insensitively against the account GitHub linked to the commit."
+            },
+            "emails": {
+              "type": "array",
+              "items": { "$ref": "#/definitions/email" },
+              "uniqueItems": true,
+              "default": [],
+              "description": "Exact email addresses, matched case-insensitively. Only counts when GitHub linked the address to an account, which it does only for verified addresses."
+            }
+          }
+        },
+        "github_team": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Model C. Requires the GitHub App permission Organization > Members: read.",
+          "properties": {
+            "organization": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$",
+              "description": "Organisation that owns the team. Must match github_membership.organization when that is set."
+            },
+            "team": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9-]{0,99}$",
+              "description": "Team slug (as in the team URL), e.g. commit-trusted-developers. Members of child teams count, as GitHub reports them as team members."
+            }
+          }
+        }
+      }
+    },
     "exceptions": {
       "type": "object",
       "additionalProperties": false,
@@ -208,8 +263,8 @@
         },
         "include_merge_commits": {
           "type": "boolean",
-          "default": false,
-          "description": "Include commits with more than one parent. The GitHub synthetic pull-request merge commit is never evaluated."
+          "default": true,
+          "description": "Evaluate commits with more than one parent. A merge commit can carry arbitrary changes, so false is rejected in enforce mode and whenever an engine is required. The GitHub synthetic pull-request merge commit is never evaluated."
         }
       }
     },
@@ -225,7 +280,9 @@
         "unverified_domain": { "$ref": "#/definitions/failureAction" },
         "non_member": { "$ref": "#/definitions/failureAction" },
         "membership_unavailable": { "$ref": "#/definitions/failureAction" },
-        "verification_unavailable": { "$ref": "#/definitions/failureAction" }
+        "verification_unavailable": { "$ref": "#/definitions/failureAction" },
+        "unauthorized_developer": { "$ref": "#/definitions/failureAction" },
+        "developer_authorization_unavailable": { "$ref": "#/definitions/failureAction" }
       }
     },
     "limits": {

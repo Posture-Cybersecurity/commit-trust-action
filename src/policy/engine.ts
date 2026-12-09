@@ -9,6 +9,14 @@ export function isFailure(check: CheckResult, policy: CommitTrustPolicy): boolea
   return (action ?? 'fail') === 'fail';
 }
 
+/** A check that did not meet the policy but did not fail the run because its failure action is "warn" or "ignore". */
+export function isNotEnforced(check: CheckResult, policy: CommitTrustPolicy): boolean {
+  if (check.status === 'warned') return true;
+  if (check.status === 'unavailable') return !isFailure(check, policy);
+  // "ignore" is reported as skipped with its failure key kept; other skips carry no key, or one that cannot be "ignore" (verification_unavailable).
+  return check.status === 'skipped' && check.failureKey !== undefined && policy.failurePolicy[check.failureKey] === 'ignore';
+}
+
 export function countChecks(checks: CheckResult[]): CheckCounts {
   const counts: CheckCounts = { passed: 0, failed: 0, warned: 0, skipped: 0, delegated: 0, unavailable: 0 };
   for (const check of checks) counts[check.status] += 1;
@@ -27,6 +35,11 @@ export function requiredEngines(policy: CommitTrustPolicy): EngineId[] {
   }
   if (policy.domainVerification.required) required.push('domain');
   if (policy.githubMembership.required) required.push('membership');
+  if (policy.developerAuthorization.required) {
+    // Authorisation reads identities from the identity engine; Model C also needs the App client of the membership engine.
+    if (!required.includes('identity')) required.push('identity');
+    if (policy.developerAuthorization.model === 'github_team' && !required.includes('membership')) required.push('membership');
+  }
   return required;
 }
 
@@ -66,6 +79,7 @@ export function summarize(input: SummaryInput): RunSummary {
     failedCommits,
     checks: counts,
     requiredFailures,
+    notEnforcedChecks: checks.filter((check) => isNotEnforced(check, input.policy)).length,
     delegatedEngines: requiredDelegated,
   };
 }

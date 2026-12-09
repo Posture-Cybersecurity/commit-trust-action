@@ -125,11 +125,13 @@ export class GitHubClient {
           throw new CommitTrustError('AUTH_INVALID', 'GitHub rejected the authentication token (401). Check github-token or GitHub App credentials.');
         }
         if (response.status === 403 || response.status === 429) {
-          const rateLimited = response.headers.get('x-ratelimit-remaining') === '0' || response.status === 429;
+          // GitHub's secondary rate limit is a 403 with retry-after or a "secondary rate limit" message while x-ratelimit-remaining is non-zero.
+          const secondary = response.headers.has('retry-after') || /rate limit/i.test(text);
+          const rateLimited = response.headers.get('x-ratelimit-remaining') === '0' || response.status === 429 || secondary;
           throw new CommitTrustError(
             rateLimited ? 'API_UNAVAILABLE' : 'API_FORBIDDEN',
             rateLimited
-              ? `GitHub API rate limit exhausted; verification is unavailable (status ${response.status}).`
+              ? `GitHub API rate limit ${secondary ? '(secondary rate limit) ' : ''}reached; verification is unavailable (status ${response.status}). This is not a permissions problem; re-run the job later.`
               : `GitHub API denied the request (403). The token lacks a required permission or the resource is restricted.`,
             { details: { path: redactPath(path), documentation: response.headers.get('x-accepted-github-permissions') ?? undefined } },
           );

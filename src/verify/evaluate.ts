@@ -1,6 +1,8 @@
 import type { CommitTrustPolicy, EngineSelection } from '../config/types.js';
 import type { GithubCommitDetail } from '../github/commits.js';
 import type { MembershipChecker } from '../github/membership.js';
+import type { TeamAuthorizer } from '../github/team.js';
+import { evaluateDeveloperAuthorization } from '../identity/authorization.js';
 import type { DomainVerifier } from '../domain/verify.js';
 import { evaluateSignature } from '../signature/evaluate.js';
 import { botExceptionFor, evaluateIdentity } from '../identity/evaluate.js';
@@ -58,6 +60,8 @@ export interface EvaluateCommitOptions {
   membership: MembershipChecker;
   /** When membership is required but no App credentials exist. */
   membershipUnavailableReason?: string;
+  /** Model C team lookups; null when the github_team model is not configured. */
+  teamAuthorizer?: TeamAuthorizer | null;
 }
 
 export async function evaluateCommit(options: EvaluateCommitOptions): Promise<CommitReport> {
@@ -236,6 +240,16 @@ export async function evaluateCommit(options: EvaluateCommitOptions): Promise<Co
     }
   } else {
     checks.push(delegatedCheck('membership', subject));
+  }
+
+  // ---- Developer authorisation (independent, cumulative control) ----
+  const authorization = policy.developerAuthorization;
+  const authorizationEngine: EngineId = authorization.model === 'github_team' ? 'membership' : 'identity';
+  if (authorization.required && executed.has('identity') && executed.has(authorizationEngine)) {
+    for (const role of ['author', 'committer', 'signer'] as const) {
+      const evaluation = identities[role];
+      if (evaluation) checks.push(await evaluateDeveloperAuthorization(evaluation, policy, subject, options.teamAuthorizer ?? null));
+    }
   }
 
   const report: CommitReport = {

@@ -5,6 +5,7 @@ Commit Trust is a GitHub Action and CLI that evaluates commit trust with a polic
 - the commit signature and GitHub's signature verification result;
 - the author, committer and signer identity, including optional domain control;
 - GitHub organisation and team membership through a customer-owned GitHub App;
+- optional developer authorisation, which limits passing commits to designated developers through an explicit allowlist or a GitHub Team;
 - coverage and integrity of the commit set for the triggering event.
 
 It never contacts a POSTURE-hosted service. API traffic goes to GitHub and DNS lookups go to the runner's resolver.
@@ -41,6 +42,28 @@ version: 1
 
 Start in `audit` mode. Use `policy.enforcement: enforce` only after the policy has been reviewed and tested. The full schema is in [`schema/commit-trust.schema.json`](schema/commit-trust.schema.json); examples are in [`examples/policies`](examples/policies).
 
+## Developer authorisation
+
+Identity checks establish that a commit comes from a real, approved identity (for example a verified `@acme.example` address). Developer authorisation is a separate, mandatory check: only designated developers can produce commits that pass. A domain, email or user allowlist never satisfies it.
+
+```yaml
+developer_authorization:
+  required: true
+  model: github_team            # or: allowlist
+  github_team:
+    organization: acme
+    team: commit-trusted-developers
+```
+
+- **`github_team` (recommended):** the author, committer and signer must each be active members of the team. Administrators manage the roster in GitHub without editing the policy. The GitHub App needs only Organization → Members: read.
+- **`allowlist`:** explicit `github_users` and verified `emails` listed in the policy.
+
+Missing credentials, missing permissions and API failures fail closed. Signatures are required, the signature and authorisation failure actions must be `fail`, and a bot never satisfies authorisation: the signed committer must be an authorised human.
+
+On `pull_request`, the workflow that runs Commit Trust comes from the pull request itself, so enforce it through an organisation required workflow rather than a same-repository status check alone (see [Protecting the enforcement workflow](docs/DEVELOPER-AUTHORIZATION.md#protecting-the-enforcement-workflow)).
+
+See [`docs/DEVELOPER-AUTHORIZATION.md`](docs/DEVELOPER-AUTHORIZATION.md) for the full semantics, the GitHub App setup and a worked deployment for 100 employees with 40 developers.
+
 ## Policy trust boundary
 
 `policy-source` decides which text is authoritative:
@@ -64,7 +87,7 @@ The Action records the policy path, source, resolved SHA where available, and a 
 | `policy-source` | `base-ref` (default), `file`, `ref:<ref>`, or `repo:<owner>/<repo>@<ref>`. |
 | `enforcement` | `true` for enforce mode, `false` for audit. Defaults to the policy value. |
 | `github-token` | Token used for commit, policy and status API reads. |
-| `github-app-id`, `github-app-installation-id`, `github-app-private-key` | Customer-owned App credentials for organisation membership. |
+| `github-app-id`, `github-app-installation-id`, `github-app-private-key` | Customer-owned App credentials for organisation membership and `github_team` developer authorisation. |
 | `engines` | Comma-separated subset of `signature,identity,domain,membership`. |
 | `commit-shas` | Optional full 40/64-hex SHAs for manual event runs only. |
 | `max-commits`, `max-api-requests`, `api-timeout`, `dns-timeout`, `overall-timeout`, `retries` | Resource limits and timeouts. |

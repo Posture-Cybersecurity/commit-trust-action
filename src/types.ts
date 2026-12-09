@@ -155,5 +155,7 @@ export interface RunSummary {
   failedCommits: number;
   checks: CheckCounts;
   requiredFailures: number;
+  /** Checks that did not meet the policy but did not fail the run because failure_policy says "warn" or "ignore". */
+  notEnforcedChecks: number;
   delegatedEngines: EngineId[];
 }
