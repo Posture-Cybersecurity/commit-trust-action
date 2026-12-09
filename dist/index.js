@@ -15447,7 +15447,7 @@ var import_ajv = __toESM(require_ajv());
 // schema/commit-trust.schema.json
 var commit_trust_schema_default = {
   $schema: "http://json-schema.org/draft-07/schema#",
-  $id: "https://raw.githubusercontent.com/Posture-Cybersecurity/commit-trust-action/v0.1.0/schema/commit-trust.schema.json",
+  $id: "https://raw.githubusercontent.com/Posture-Cybersecurity/commit-trust-action/v0.2.0/schema/commit-trust.schema.json",
   title: "Commit Trust policy",
   description: "Version 1 policy for the Commit Trust GitHub Action. Every object rejects unknown properties so that a misspelled security control cannot be silently ignored.",
   type: "object",
@@ -17620,7 +17620,7 @@ var import_node_path3 = __toESM(require("node:path"));
 
 // src/version.ts
 var ACTION_NAME = "commit-trust";
-var ACTION_VERSION = "0.1.0";
+var ACTION_VERSION = "0.2.0";
 var REPORT_VERSION = 1;
 
 // src/report/report.ts

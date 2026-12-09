@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 — 2026-12-09
 
 ### Added
 
@@ -31,14 +31,13 @@
 - A passing run that relied on a `warn` or `ignore` failure action now uses a `::warning::` annotation instead of `::notice::`, is labelled "PASSED, NOT FULLY ENFORCED" in the job summary, and says "not enforced" in the commit status description.
 - GitHub's secondary rate limit (a `403` with `retry-after` or a "rate limit" message) is reported as a rate limit instead of a permissions error: the error code is now `API_UNAVAILABLE` instead of `API_FORBIDDEN`. It still fails closed.
 - Documentation: [Protecting the enforcement workflow](docs/DEVELOPER-AUTHORIZATION.md#protecting-the-enforcement-workflow) and the GitHub merge-method limitations of developer authorisation.
-
 - The GitHub App request budget is now sized for the run: every planned membership and team lookup for the distinct accounts in the run, with retry headroom. It never drops below the previous fixed 50 and never exceeds `limits.max_api_requests`. Runs that previously failed closed with "request limit reached" because many different people committed can now complete. Runs over `max_api_requests` still fail closed. Commit details are now fetched before the App token is requested.
 
 ### Compatibility
 
 - Schema version stays `1`. The developer-authorisation block is optional and disabled by default.
 - Existing v0.1.0 policies validate and produce the same checks, with two deliberate security exceptions: merge commits are now evaluated, and an explicit `pull_requests.include_merge_commits: false` is rejected outside audit mode.
-- Reporting is additive: `summary.notEnforcedChecks` is a new field, and passes that relied on `warn` are labelled as not fully enforced.
+- Reporting is additive: `summary.notEnforcedChecks` is a new field, and passes that relied on `warn` or `ignore` are labelled as not fully enforced.
 
 ## 0.1.0
 
