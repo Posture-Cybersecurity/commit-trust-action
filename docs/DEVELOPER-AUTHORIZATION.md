@@ -56,7 +56,7 @@ If a role is not linked to any GitHub account, the check fails as `DEVELOPER_IDE
 - **Author:** an author listed in `exceptions.allowed_bots` is skipped (`DEVELOPER_AUTHORIZATION_BOT_EXCEPTION`). The author line is not authenticated, so it is never trusted on its own; the committer must still be an authorised developer.
 - A bot login cannot be listed in `developer_authorization.allowlist.github_users` (the schema accepts only user logins), and `web-flow` is rejected.
 
-A role counts as an allowed bot only when GitHub reports the linked account as type `Bot`, its login ends in `[bot]`, and it is listed in `exceptions.allowed_bots`. User accounts cannot contain `[` in their login, so a human cannot claim a bot exception.
+A role counts as an allowed bot only when its login ends in `[bot]`, it is listed in `exceptions.allowed_bots`, and GitHub reports the linked account as type `Bot` (if GitHub omits the type, the `[bot]` suffix alone decides). User accounts cannot contain `[` in their login, so a human cannot claim a bot exception.
 
 **Approved automation** therefore needs an authorised developer to take responsibility for the change: check out the bot's branch, commit (for example `git commit --amend --no-edit -S`, or `git rebase --exec 'git commit --amend --no-edit -S' <base>`), and push. The bot stays the author; the authorised developer is the signed committer. Bot-only pull requests, such as unmodified Dependabot or Renovate pull requests, fail developer authorisation.
 
@@ -230,7 +230,7 @@ While `developer_authorization.required` is true, these failure actions must be 
 
 For a staged rollout, use `policy.enforcement: audit`. Violations are then reported as `failed` and the job exits successfully, with an audit-mode warning.
 
-Policies without developer authorisation may still use `warn`. A run that passes only because a check was set to `warn` is labelled **PASSED, NOT FULLY ENFORCED** in the job summary, with a `::warning::` annotation, a `Not enforced` report warning, `summary.notEnforcedChecks` in the JSON report, and "not enforced" in the commit status description.
+Policies without developer authorisation may still use `warn`, and `ignore` where the policy allows it. A run that passes only because a check was set to `warn` or `ignore` is labelled **PASSED, NOT FULLY ENFORCED** in the job summary, with a `::warning::` annotation, a `Not enforced` report warning, `summary.notEnforcedChecks` in the JSON report, and "not enforced" in the commit status description.
 
 ## 6. Deploying for 100 employees and 40 authorised developers
 
@@ -283,7 +283,7 @@ Policies without developer authorisation may still use `warn`. A run that passes
 
 ### Protecting the enforcement workflow
 
-For `pull_request` events, GitHub runs the workflow file as it exists in the pull request. Anyone who can open a pull request, including from a fork, can change that file: delete the Commit Trust step, set the `enforcement` input to `audit`, or replace the job with one that always succeeds. The job then reports success under the same name. Commit Trust reads its **policy** from the protected base branch, but it cannot protect the **workflow** that runs it. A workflow that the pull request can modify must not be the only enforcement boundary.
+For `pull_request` events, GitHub runs the workflow file as it exists in the pull request. Anyone who can open a pull request, including from a fork, can change that file: delete the Commit Trust step, set the Action's `enforcement` input to `false` (which turns the run into an audit that exits successfully), or replace the job with one that always succeeds. The job then reports success under the same name. Commit Trust reads its **policy** from the protected base branch, but it cannot protect the **workflow** that runs it. A workflow that the pull request can modify must not be the only enforcement boundary.
 
 The GitHub controls below are not equivalent. Choose them in this order.
 
@@ -292,7 +292,7 @@ The GitHub controls below are not equivalent. Choose them in this order.
 | **Required workflow** (an organisation ruleset with **Require workflows to pass before merging**) | The workflow file lives in a separate repository and runs at a ref the organisation chooses. A pull request in the target repository cannot change or remove it. **This is the recommended enforcement boundary.** | It is configured by organisation owners and depends on your GitHub plan; check GitHub's documentation for availability. Validate it on a test repository first, including how it receives the App secrets. |
 | **Branch protection or ruleset: Require status checks to pass** | Blocks merging while the named check is failing or missing. | It matches the check by name. A pull request that edits the workflow file can produce a passing check with the same name. Restricting the check to the GitHub Actions source does not help, because the modified workflow also runs on GitHub Actions. Required alone, it is not a trusted boundary. |
 | **CODEOWNERS with Require review from Code Owners**, covering `.github/workflows/` and `.github/commit-trust.yml` | A designated owner must approve any pull request that changes the workflow or the policy. | The modified workflow still runs and can report success; protection depends on the reviewer noticing the change. It does not stop a pull request from merging on a green check if the owner approves by mistake, and it only covers paths listed in CODEOWNERS. It is a useful second layer, **not** a substitute for a required workflow. |
-| **Workflow permissions and token restrictions** (`permissions: contents: read`, read-only default `GITHUB_TOKEN`, fork pull request approval) | Limit what a workflow run can write. Fork pull requests receive a read-only token and no secrets, so Model C fails closed for them. | A same-repository contributor who edits the workflow can request broader permissions in the file. None of these settings stop the check from being removed or replaced. |
+| **Workflow permissions and token restrictions** (`permissions: contents: read`, read-only default `GITHUB_TOKEN`, fork pull request approval) | Limit what a workflow run can write. By default, `pull_request` runs from forks receive a read-only token and no secrets, so Model C fails closed for them. Private and internal repositories can be configured to send write tokens and secrets to fork pull request workflows; keep that setting off. | A same-repository contributor who edits the workflow can request broader permissions in the file. None of these settings stop the check from being removed or replaced. |
 
 Recommended configuration for a repository that enforces developer authorisation:
 
@@ -347,7 +347,8 @@ Until step 2 is done, anyone with merge rights can merge a pull request that pas
 - **Merge commits are evaluated.** Every commit in the pull request is checked, including merge commits, because a merge commit can carry arbitrary changes. `pull_requests.include_merge_commits: false` is rejected while any check is enforced. A merge made with GitHub's **Update branch** button has the committer `web-flow`, so it fails developer authorisation like other web-interface commits. Update branches locally (merge or rebase, then sign and push).
 - **GitHub merge methods.** Commit Trust authorises the commits in a pull request before it is merged. Commits that GitHub itself creates have the committer `web-flow` and fail developer authorisation:
   - **Update branch** button: the merge commit added to the pull request fails. Update branches locally.
-  - **Squash and merge** and **Rebase and merge:** the commits GitHub writes to the base branch are committed by `web-flow`. A Commit Trust run on `push` to the default branch with developer authorisation required fails for them. Run developer authorisation on `pull_request` only, not on pushes to the protected branch.
+  - **Squash and merge:** the commit GitHub writes to the base branch is committed by `web-flow`. A Commit Trust run on `push` to the default branch with developer authorisation required fails for it. Run developer authorisation on `pull_request` only, not on pushes to the protected branch.
+  - **Rebase and merge:** GitHub rewrites the commits onto the base branch. Whether GitHub records itself (`web-flow`) or the original developer as committer has **not been validated**; until it is, treat these commits like squash merges and do not enforce developer authorisation on `push` runs.
   - **Merge queue** (`merge_group`): the merge commits GitHub creates for the queue fail. Developer authorisation is not compatible with a merge queue.
   - **Create a merge commit:** the merge commit is created after the check has passed and is not evaluated at pull-request time; a later `push` run would fail it for the same reason.
 - **Bot-only pull requests fail.** See [Bots and automation](#2-which-identity-must-be-authorised). An authorised developer must re-commit and sign a bot's changes.

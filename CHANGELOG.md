@@ -18,7 +18,7 @@
   - `DEVELOPER_AUTHORIZATION_UNAVAILABLE`
   - `DEVELOPER_AUTHORIZATION_BOT_EXCEPTION`
   - `AUTOMATION_NOT_A_DEVELOPER`
-- Report field `summary.notEnforcedChecks`, and the "PASSED, NOT FULLY ENFORCED" label for runs that passed only because a check was set to `warn`.
+- Report field `summary.notEnforcedChecks`, and the "PASSED, NOT FULLY ENFORCED" label for runs that passed only because a check was set to `warn` or `ignore`.
 - Example policies `examples/policies/developer-allowlist.yml` and `examples/policies/developer-team.yml`.
 - `commit-trust policy validate` prints the developer-authorisation mode.
 
@@ -28,8 +28,8 @@
 - **Security:** `developer_authorization.required: true` now also requires `signatures.required: true` and `identity.verify_committer` or `identity.verify_signer`, because the account GitHub links to an unsigned commit, or to an author email, can be chosen by whoever makes the commit.
 - **Security:** while `developer_authorization.required` is true, `unsigned_commit`, `invalid_signature`, `unverified_email`, `verification_unavailable`, `unauthorized_developer` and `developer_authorization_unavailable` must be `fail`. `warn` on a signature action let an unsigned commit pass as an authorised developer. Use `policy.enforcement: audit` for a staged rollout.
 - **Security:** a bot or GitHub's `web-flow` account never satisfies developer authorisation as committer or signer (`AUTOMATION_NOT_A_DEVELOPER`), even when listed in `exceptions.allowed_bots`. Bot-only commits now fail; an authorised developer must re-commit and sign a bot's change. `web-flow` cannot be added to the developer allowlist.
-- A passing run that relied on a `warn` failure action now uses a `::warning::` annotation instead of `::notice::`, is labelled "PASSED, NOT FULLY ENFORCED" in the job summary, and says "not enforced" in the commit status description.
-- GitHub's secondary rate limit (a `403` with `retry-after` or a "rate limit" message) is reported as a rate limit instead of a permissions error. It still fails closed.
+- A passing run that relied on a `warn` or `ignore` failure action now uses a `::warning::` annotation instead of `::notice::`, is labelled "PASSED, NOT FULLY ENFORCED" in the job summary, and says "not enforced" in the commit status description.
+- GitHub's secondary rate limit (a `403` with `retry-after` or a "rate limit" message) is reported as a rate limit instead of a permissions error: the error code is now `API_UNAVAILABLE` instead of `API_FORBIDDEN`. It still fails closed.
 - Documentation: [Protecting the enforcement workflow](docs/DEVELOPER-AUTHORIZATION.md#protecting-the-enforcement-workflow) and the GitHub merge-method limitations of developer authorisation.
 
 - The GitHub App request budget is now sized for the run: every planned membership and team lookup for the distinct accounts in the run, with retry headroom. It never drops below the previous fixed 50 and never exceeds `limits.max_api_requests`. Runs that previously failed closed with "request limit reached" because many different people committed can now complete. Runs over `max_api_requests` still fail closed. Commit details are now fetched before the App token is requested.

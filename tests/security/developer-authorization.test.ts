@@ -388,7 +388,7 @@ describe('Bots never substitute for an authorised developer (CT-2)', { concurren
   });
 });
 
-describe('Warn-mode results are visibly not enforced (L-1)', { concurrency: 1 }, () => {
+describe('Warn- and ignore-mode results are visibly not enforced (L-1, R3-2)', { concurrency: 1 }, () => {
   it('a pass that relied on a "warn" action is labelled in the report, job summary, annotation and status', async () => {
     const result = await runHarness({ commits: [aliceUnsigned], policy: { ...basePolicy, failure_policy: { unsigned_commit: 'warn' } }, inputs: { 'INPUT_POST-STATUS': 'true' } });
     assert.equal(result.exitCode, 0);
@@ -396,9 +396,28 @@ describe('Warn-mode results are visibly not enforced (L-1)', { concurrency: 1 },
     assert.equal(result.reportJson?.summary.notEnforcedChecks, 1);
     assert.ok(result.reportJson?.warnings.some((warning) => warning.startsWith('Not enforced: 1 check(s)')));
     assert.match(result.summary, /PASSED, NOT FULLY ENFORCED/);
-    assert.match(result.stdout, /::warning::Commit Trust passed for 1 commit\(s\), but 1 check\(s\) set to "warn" were not enforced/);
+    assert.match(result.stdout, /::warning::Commit Trust passed for 1 commit\(s\), but 1 check\(s\) set to "warn" or "ignore" were not enforced/);
     const status = result.calls.find((call) => call.url.includes('/statuses/'));
     assert.match(String(status?.body ?? ''), /not enforced/);
+    // Only the warned signature check counts; the signature type check skipped for an unsigned commit is not a policy failure.
+    const typeCheck = result.reportJson?.commits[0]?.checks.find((check) => check.id === 'signature.type');
+    assert.equal(typeCheck?.status, 'skipped');
+  });
+
+  it('a pass that relied on an "ignore" action is labelled too, not shown as fully enforced (review finding R3-2)', async () => {
+    const policy = {
+      ...basePolicy,
+      identity: { require_verified_github_identity: false, allowed_domains: ['example.org'] },
+      failure_policy: { unapproved_domain: 'ignore' },
+    };
+    const result = await runHarness({ commits: [alice], policy });
+    assert.equal(result.exitCode, 0);
+    assert.equal(result.reportJson?.summary.result, 'passed');
+    const ignored = (result.reportJson?.commits[0]?.checks ?? []).filter((check) => check.status === 'skipped' && check.failureKey === 'unapproved_domain');
+    assert.ok(ignored.length > 0, 'the unapproved domain is reported as an ignored check');
+    assert.equal(result.reportJson?.summary.notEnforcedChecks, ignored.length);
+    assert.match(result.summary, /PASSED, NOT FULLY ENFORCED/);
+    assert.doesNotMatch(result.summary, /✅ PASSED/);
   });
 
   it('a fully enforced pass is not labelled', async () => {

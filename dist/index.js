@@ -15883,6 +15883,11 @@ function isFailure(check, policy) {
   const action = check.failureKey ? policy.failurePolicy[check.failureKey] : "fail";
   return (action ?? "fail") === "fail";
 }
+function isNotEnforced(check, policy) {
+  if (check.status === "warned") return true;
+  if (check.status === "unavailable") return !isFailure(check, policy);
+  return check.status === "skipped" && check.failureKey !== void 0 && policy.failurePolicy[check.failureKey] === "ignore";
+}
 function countChecks(checks) {
   const counts = { passed: 0, failed: 0, warned: 0, skipped: 0, delegated: 0, unavailable: 0 };
   for (const check of checks) counts[check.status] += 1;
@@ -15931,7 +15936,7 @@ function summarize(input) {
     failedCommits,
     checks: counts,
     requiredFailures,
-    notEnforcedChecks: checks.filter((check) => check.status === "warned" || check.status === "unavailable" && !isFailure(check, input.policy)).length,
+    notEnforcedChecks: checks.filter((check) => isNotEnforced(check, input.policy)).length,
     delegatedEngines: requiredDelegated
   };
 }
@@ -17834,7 +17839,7 @@ function renderSummaryMarkdown(report, maxCommitRows = 50) {
   }
   if (notEnforced > 0) {
     lines.push(
-      `**Not enforced:** ${notEnforced} check(s) did not meet the policy but are set to \`warn\` in \`failure_policy\`, so they did not fail this run.`
+      `**Not enforced:** ${notEnforced} check(s) did not meet the policy but are set to \`warn\` or \`ignore\` in \`failure_policy\`, so they did not fail this run.`
     );
   }
   lines.push("");
@@ -18231,7 +18236,7 @@ async function runAction(deps = {}) {
     }
     if (summary.notEnforcedChecks > 0) {
       warnings.push(
-        `Not enforced: ${summary.notEnforcedChecks} check(s) did not meet the policy but are set to "warn" in failure_policy, so they did not fail this run.`
+        `Not enforced: ${summary.notEnforcedChecks} check(s) did not meet the policy but are set to "warn" or "ignore" in failure_policy, so they did not fail this run.`
       );
     }
     if (excluded.length > 0) warnings.push(`${excluded.length} commit(s) were excluded: ${excluded.map((entry) => entry.sha.slice(0, 12)).join(", ")}`);
@@ -18298,7 +18303,7 @@ async function runAction(deps = {}) {
 `);
     } else if (summary.notEnforcedChecks > 0) {
       write(
-        `::warning::${escapeWorkflowData(`Commit Trust passed for ${summary.commits} commit(s), but ${summary.notEnforcedChecks} check(s) set to "warn" were not enforced.`)}
+        `::warning::${escapeWorkflowData(`Commit Trust passed for ${summary.commits} commit(s), but ${summary.notEnforcedChecks} check(s) set to "warn" or "ignore" were not enforced.`)}
 `
       );
     } else {

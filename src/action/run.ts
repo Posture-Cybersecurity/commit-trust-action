@@ -394,7 +394,7 @@ export async function runAction(deps: RunDependencies = {}): Promise<RunResult> 
     }
     if (summary.notEnforcedChecks > 0) {
       warnings.push(
-        `Not enforced: ${summary.notEnforcedChecks} check(s) did not meet the policy but are set to "warn" in failure_policy, so they did not fail this run.`,
+        `Not enforced: ${summary.notEnforcedChecks} check(s) did not meet the policy but are set to "warn" or "ignore" in failure_policy, so they did not fail this run.`,
       );
     }
     if (excluded.length > 0) warnings.push(`${excluded.length} commit(s) were excluded: ${excluded.map((entry) => entry.sha.slice(0, 12)).join(', ')}`);
@@ -466,7 +466,7 @@ export async function runAction(deps: RunDependencies = {}): Promise<RunResult> 
       write(`::warning::Commit Trust completed only a partial verification (delegated engines).\n`);
     } else if (summary.notEnforcedChecks > 0) {
       write(
-        `::warning::${escapeWorkflowData(`Commit Trust passed for ${summary.commits} commit(s), but ${summary.notEnforcedChecks} check(s) set to "warn" were not enforced.`)}\n`,
+        `::warning::${escapeWorkflowData(`Commit Trust passed for ${summary.commits} commit(s), but ${summary.notEnforcedChecks} check(s) set to "warn" or "ignore" were not enforced.`)}\n`,
       );
     } else {
       write(`::notice::Commit Trust passed for ${summary.commits} commit(s).\n`);

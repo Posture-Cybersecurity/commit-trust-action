@@ -322,7 +322,7 @@ export function renderSummaryMarkdown(report: RunReport, maxCommitRows = 50): st
   }
   if (notEnforced > 0) {
     lines.push(
-      `**Not enforced:** ${notEnforced} check(s) did not meet the policy but are set to \`warn\` in \`failure_policy\`, so they did not fail this run.`,
+      `**Not enforced:** ${notEnforced} check(s) did not meet the policy but are set to \`warn\` or \`ignore\` in \`failure_policy\`, so they did not fail this run.`,
     );
   }
   lines.push('');
