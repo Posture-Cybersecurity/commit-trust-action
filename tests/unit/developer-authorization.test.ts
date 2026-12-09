@@ -170,6 +170,17 @@ describe('developer authorisation policy', () => {
       pull_requests: { include_merge_commits: false },
     });
     assert.equal(nothingEnforced.pullRequests.includeMergeCommits, false);
+    // Review finding R4-1: enforce mode alone is enough, even with no required engine.
+    expectConfigError(
+      {
+        version: 1,
+        policy: { enforcement: 'enforce' },
+        signatures: { required: false },
+        identity: { require_verified_github_identity: false, require_github_account: false, allowed_domains: ['acme.com'] },
+        pull_requests: { include_merge_commits: false },
+      },
+      /include_merge_commits cannot be false/,
+    );
   });
 
   it('accepts a case-only organisation difference from github_membership and requires the needed engines', () => {

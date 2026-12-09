@@ -15711,7 +15711,7 @@ var commit_trust_schema_default = {
         include_merge_commits: {
           type: "boolean",
           default: true,
-          description: "Evaluate commits with more than one parent. A merge commit can carry arbitrary changes, so false is rejected while any check is enforced. The GitHub synthetic pull-request merge commit is never evaluated."
+          description: "Evaluate commits with more than one parent. A merge commit can carry arbitrary changes, so false is rejected in enforce mode and whenever an engine is required. The GitHub synthetic pull-request merge commit is never evaluated."
         }
       }
     },
@@ -16130,7 +16130,7 @@ function normalizePolicy(raw) {
     },
     pullRequests: {
       verifyAllCommits: true,
-      // A merge commit can carry arbitrary changes, so it is evaluated unless the policy opts out (only allowed when nothing is enforced).
+      // A merge commit can carry arbitrary changes, so it is evaluated unless the policy opts out (only allowed in audit mode with no required engine).
       includeMergeCommits: bool(pullRequests.include_merge_commits, true)
     },
     failurePolicy,
@@ -16260,9 +16260,9 @@ function assertSemantics(policy) {
       problems.push("developer_authorization.required needs identity.verify_committer or identity.verify_signer; the author alone can be impersonated");
     }
   }
-  if (!policy.pullRequests.includeMergeCommits && requiredEngines(policy).length > 0) {
+  if (!policy.pullRequests.includeMergeCommits && (policy.policy.enforcement === "enforce" || requiredEngines(policy).length > 0)) {
     problems.push(
-      "pull_requests.include_merge_commits cannot be false while any check is enforced: a skipped merge commit could carry unverified changes"
+      "pull_requests.include_merge_commits cannot be false in enforce mode or while any check is required: a skipped merge commit could carry unverified changes"
     );
   }
   if (problems.length > 0) {
@@ -18104,6 +18104,12 @@ async function runAction(deps = {}) {
     );
     const policy = loaded.policy;
     enforcement = inputs.enforcement ?? policy.policy.enforcement;
+    if (enforcement === "enforce" && !policy.pullRequests.includeMergeCommits) {
+      throw new CommitTrustError(
+        "CONFIG_INVALID",
+        "pull_requests.include_merge_commits cannot be false when the run enforces: a skipped merge commit could carry unverified changes"
+      );
+    }
     const limits = {
       maxCommits: inputs.maxCommits ?? policy.limits.maxCommits,
       maxApiRequests: inputs.maxApiRequests ?? policy.limits.maxApiRequests,

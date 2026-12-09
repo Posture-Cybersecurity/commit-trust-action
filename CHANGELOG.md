@@ -24,7 +24,7 @@
 
 ### Changed
 
-- **Security (behaviour change):** merge commits in a pull request are now evaluated. `pull_requests.include_merge_commits` defaults to `true`, and `false` is rejected while any check is enforced. Previously an unsigned merge commit by anyone could carry unverified changes into a pull request that otherwise passed (present since v0.1.0). Merges made with GitHub's **Update branch** button (committer `web-flow`) now fail identity and developer-authorisation checks; update branches locally instead.
+- **Security (behaviour change):** merge commits in a pull request are now evaluated. `pull_requests.include_merge_commits` defaults to `true`, and `false` is rejected in enforce mode (including when the Action's `enforcement: true` input turns an audit policy into an enforcing run) and whenever an engine is required. Previously an unsigned merge commit by anyone could carry unverified changes into a pull request that otherwise passed (present since v0.1.0). Merges made with GitHub's **Update branch** button (committer `web-flow`) now fail identity and developer-authorisation checks; update branches locally instead.
 - **Security:** `developer_authorization.required: true` now also requires `signatures.required: true` and `identity.verify_committer` or `identity.verify_signer`, because the account GitHub links to an unsigned commit, or to an author email, can be chosen by whoever makes the commit.
 - **Security:** while `developer_authorization.required` is true, `unsigned_commit`, `invalid_signature`, `unverified_email`, `verification_unavailable`, `unauthorized_developer` and `developer_authorization_unavailable` must be `fail`. `warn` on a signature action let an unsigned commit pass as an authorised developer. Use `policy.enforcement: audit` for a staged rollout.
 - **Security:** a bot or GitHub's `web-flow` account never satisfies developer authorisation as committer or signer (`AUTOMATION_NOT_A_DEVELOPER`), even when listed in `exceptions.allowed_bots`. Bot-only commits now fail; an authorised developer must re-commit and sign a bot's change. `web-flow` cannot be added to the developer allowlist.
@@ -37,7 +37,7 @@
 ### Compatibility
 
 - Schema version stays `1`. The developer-authorisation block is optional and disabled by default.
-- Existing v0.1.0 policies validate and produce the same checks, with two deliberate security exceptions: merge commits are now evaluated, and an explicit `pull_requests.include_merge_commits: false` is rejected while any check is enforced.
+- Existing v0.1.0 policies validate and produce the same checks, with two deliberate security exceptions: merge commits are now evaluated, and an explicit `pull_requests.include_merge_commits: false` is rejected outside audit mode.
 - Reporting is additive: `summary.notEnforcedChecks` is a new field, and passes that relied on `warn` are labelled as not fully enforced.
 
 ## 0.1.0

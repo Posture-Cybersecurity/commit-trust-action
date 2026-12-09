@@ -216,7 +216,7 @@ export function normalizePolicy(raw: unknown): CommitTrustPolicy {
     },
     pullRequests: {
       verifyAllCommits: true,
-      // A merge commit can carry arbitrary changes, so it is evaluated unless the policy opts out (only allowed when nothing is enforced).
+      // A merge commit can carry arbitrary changes, so it is evaluated unless the policy opts out (only allowed in audit mode with no required engine).
       includeMergeCommits: bool(pullRequests.include_merge_commits, true),
     },
     failurePolicy,
@@ -394,9 +394,10 @@ function assertSemantics(policy: CommitTrustPolicy): void {
     }
   }
 
-  if (!policy.pullRequests.includeMergeCommits && requiredEngines(policy).length > 0) {
+  // Any identity, domain or signature rule can fail a run in enforce mode, not only required engines (review finding R4-1).
+  if (!policy.pullRequests.includeMergeCommits && (policy.policy.enforcement === 'enforce' || requiredEngines(policy).length > 0)) {
     problems.push(
-      'pull_requests.include_merge_commits cannot be false while any check is enforced: a skipped merge commit could carry unverified changes',
+      'pull_requests.include_merge_commits cannot be false in enforce mode or while any check is required: a skipped merge commit could carry unverified changes',
     );
   }
 

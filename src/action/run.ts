@@ -249,6 +249,13 @@ export async function runAction(deps: RunDependencies = {}): Promise<RunResult> 
 
     const policy = loaded.policy;
     enforcement = inputs.enforcement ?? policy.policy.enforcement;
+    // The enforcement input can turn an audit policy into an enforcing run, which policy validation cannot see (review finding R4-1).
+    if (enforcement === 'enforce' && !policy.pullRequests.includeMergeCommits) {
+      throw new CommitTrustError(
+        'CONFIG_INVALID',
+        'pull_requests.include_merge_commits cannot be false when the run enforces: a skipped merge commit could carry unverified changes',
+      );
+    }
     const limits = {
       maxCommits: inputs.maxCommits ?? policy.limits.maxCommits,
       maxApiRequests: inputs.maxApiRequests ?? policy.limits.maxApiRequests,

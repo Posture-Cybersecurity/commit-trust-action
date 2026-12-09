@@ -264,7 +264,7 @@
         "include_merge_commits": {
           "type": "boolean",
           "default": true,
-          "description": "Evaluate commits with more than one parent. A merge commit can carry arbitrary changes, so false is rejected while any check is enforced. The GitHub synthetic pull-request merge commit is never evaluated."
+          "description": "Evaluate commits with more than one parent. A merge commit can carry arbitrary changes, so false is rejected in enforce mode and whenever an engine is required. The GitHub synthetic pull-request merge commit is never evaluated."
         }
       }
     },

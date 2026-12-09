@@ -284,6 +284,33 @@ describe('Merge commits are evaluated', { concurrency: 1 }, () => {
     const merge = result.reportJson?.commits.find((commit) => commit.sha === updateBranch.sha);
     assert.ok(merge?.checks.some((check) => check.id === 'authorization.committer' && check.status === 'failed'));
   });
+
+  // Review finding R4-1: an identity allowlist with no required engine let include_merge_commits: false skip an outsider's merge.
+  const allowlistOnly = {
+    version: 1,
+    signatures: { required: false },
+    identity: { require_verified_github_identity: false, require_github_account: false, allowed_domains: ['acme.com'] },
+    pull_requests: { include_merge_commits: false },
+  };
+
+  it('merge commits cannot be skipped in enforce mode, even when only an identity allowlist is enforced (R4-1)', async () => {
+    const result = await runHarness({ commits: [alice, unsignedOutsiderMerge], policy: { ...allowlistOnly, policy: { enforcement: 'enforce' } } });
+    assert.equal(result.exitCode, 1);
+    assert.equal(result.reportJson?.summary.result, 'error');
+    assert.equal(result.reportJson?.errors[0]?.code, 'CONFIG_INVALID');
+    assert.match(result.reportJson?.errors[0]?.message ?? '', /include_merge_commits cannot be false/);
+  });
+
+  it('the enforcement input cannot turn an audit policy that skips merge commits into an enforcing run (R4-1)', async () => {
+    const policy = { ...allowlistOnly, policy: { enforcement: 'audit' } };
+    const audit = await runHarness({ commits: [alice, unsignedOutsiderMerge], policy });
+    assert.equal(audit.exitCode, 0, 'audit mode may still skip merge commits; nothing is enforced');
+    assert.equal(audit.reportJson?.summary.commits, 1);
+
+    const enforced = await runHarness({ commits: [alice, unsignedOutsiderMerge], policy, inputs: { INPUT_ENFORCEMENT: 'true' } });
+    assert.equal(enforced.exitCode, 1);
+    assert.equal(enforced.reportJson?.errors[0]?.code, 'CONFIG_INVALID');
+  });
 });
 
 // Review finding CT-1: a mallory-written commit that uses alice's email, so GitHub links it to alice.
