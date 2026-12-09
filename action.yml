@@ -20,13 +20,13 @@ inputs:
     description: 'GitHub token for commit and policy API reads. Prefer secrets.GITHUB_TOKEN.'
     required: false
   github-app-id:
-    description: 'Customer-owned GitHub App ID for organisation membership checks (secret).'
+    description: 'Customer-owned GitHub App ID for organisation membership and GitHub Team developer-authorisation checks (secret).'
     required: false
   github-app-installation-id:
-    description: 'Customer-owned GitHub App installation ID for organisation membership checks (secret).'
+    description: 'Customer-owned GitHub App installation ID for organisation membership and GitHub Team developer-authorisation checks (secret).'
     required: false
   github-app-private-key:
-    description: 'Customer-owned GitHub App PEM private key for organisation membership checks. Pass only from secrets; literal values are printed in the runner input block before the Action starts.'
+    description: 'Customer-owned GitHub App PEM private key for organisation membership and GitHub Team developer-authorisation checks. Pass only from secrets; literal values are printed in the runner input block before the Action starts.'
     required: false
   commit-shas:
     description: 'Optional comma-separated, full 40/64-hex commit SHAs to verify instead of event-derived discovery.'

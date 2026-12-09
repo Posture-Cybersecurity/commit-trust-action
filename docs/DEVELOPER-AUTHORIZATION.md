@@ -1,6 +1,6 @@
 # Developer Authorisation
 
-*Unreleased: introduced after v0.1.0. Policies that leave this feature disabled behave exactly as they did in v0.1.0.*
+*Introduced in v0.2.0. Policies that leave this feature disabled behave exactly as they did in v0.1.0.*
 
 An organisation may have 100 employees who all hold a verified `@acme.example` address, while only 40 of them are designated developers. Identity checks answer the question "is this a real Acme employee?" Developer authorisation answers a separate question: "is this person allowed to produce commits that pass Commit Trust?"
 
